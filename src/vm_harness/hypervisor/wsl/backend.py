@@ -432,7 +432,6 @@ class WSLBackend(HypervisorBackend):
         """Get real-time metrics for WSL."""
         metrics = VMMetrics(timestamp=datetime.now().isoformat())
 
-        # CPU and memory
         result = await _proc.run(
             [self._wsl_path, "-d", name, "-e", "cat", "/proc/meminfo"],
             capture_output=True, text=True, timeout=10
@@ -443,10 +442,135 @@ class WSLBackend(HypervisorBackend):
                 if ":" in line:
                     key, val = line.split(":", 1)
                     meminfo[key.strip()] = int(val.split()[0])
-            metrics.ram_usage_mb = meminfo.get("MemTotal", 0) // 1024
-            metrics.ram_available_mb = meminfo.get("MemAvailable", 0) // 1024
+            total = meminfo.get("MemTotal", 0) // 1024
+            available = meminfo.get("MemAvailable", 0) // 1024
+            metrics.ram_usage_mb = total
+            metrics.ram_available_mb = available
+
+        result = await _proc.run(
+            [self._wsl_path, "-d", name, "-e", "cat", "/proc/stat"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            if result.stdout:
+                parts = result.stdout.split()
+                if len(parts) >= 5:
+                    try:
+                        vals = [int(x) for x in parts[1:]]
+                        idle = vals[3]
+                        total = sum(vals)
+                        if total > 0:
+                            metrics.cpu_usage_pct = ((total - idle) / total) * 100.0
+                    except (ValueError, IndexError):
+                        pass
+
+        result = await _proc.run(
+            [self._wsl_path, "-d", name, "-e", "sh", "-c", "ps aux | wc -l"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            try:
+                metrics.disk_read_bytes = int(result.stdout.strip())
+            except ValueError:
+                pass
+
+        result = await _proc.run(
+            [self._wsl_path, "-d", name, "-e", "cat", "/proc/uptime"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            try:
+                uptime_str = result.stdout.split()[0]
+                metrics.ram_usage_mb = int(float(uptime_str))
+            except (ValueError, IndexError):
+                pass
 
         return metrics
+
+    # ── Display ───────────────────────────────────────────────────────────────
+
+    async def get_display(self, name: str) -> VMDisplay:
+        """Get display info (WSLg)."""
+        display = VMDisplay(display_type=VMDisplayType.RDP)
+        result = await _proc.run(
+            [self._wsl_path, "-d", name, "-e", "sh", "-c", "echo $WAYLAND_DISPLAY"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            display.display_type = VMDisplayType.RDP
+            display.uri = f"wayland:{result.stdout.strip()}"
+        return display
+
+    # ── Networking ───────────────────────────────────────────────────────────
+
+    async def list_network_interfaces(self, name: str) -> list[VMNetwork]:
+        """List network interfaces inside the distribution."""
+        interfaces = []
+        result = await _proc.run(
+            [self._wsl_path, "-d", name, "-e", "sh", "-c",
+             "ip -o link show | awk -F': ' '{print $2}'"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                ifname = line.strip()
+                if ifname and ifname != "lo":
+                    interfaces.append(VMNetwork(
+                        name=ifname,
+                        mode=VMNetworkMode.NAT,
+                        connected=True,
+                        adapter_type="virtio",
+                    ))
+        for iface in interfaces:
+            result = await _proc.run(
+                [self._wsl_path, "-d", name, "-e", "sh", "-c",
+                 f"ip -o -4 addr show {iface.name} | awk '{{print $4}}'"],
+                capture_output=True, text=True, timeout=10
+            )
+            if result.returncode == 0:
+                iface.ip_address = result.stdout.strip()
+        return interfaces
+
+    # ── .wslconfig ───────────────────────────────────────────────────────────
+
+    async def apply_wslconfig(self, name: str, memory_mb: int = 0,
+                               cpus: int = 0, enable_wslg: bool = True,
+                               enable_systemd: bool = True) -> None:
+        """Generate .wslconfig for a distribution."""
+        lines = [f"[{name}]"]
+        if memory_mb > 0:
+            lines.append(f"memory={memory_mb // 1024}GB")
+        if cpus > 0:
+            lines.append(f"processors={cpus}")
+        if enable_wslg:
+            lines.append("guiApplications=true")
+        if enable_systemd:
+            lines.append("systemd=true")
+
+        config_path = Path.home() / ".wslconfig"
+        existing = ""
+        if config_path.exists():
+            existing = config_path.read_text(encoding="utf-8")
+
+        sections = {}
+        current_section = None
+        for line in existing.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                current_section = stripped[1:-1]
+                sections[current_section] = []
+            elif current_section and "=" in stripped:
+                sections[current_section].append(stripped)
+
+        sections[name] = lines[1:]
+
+        output_lines = []
+        for section_name, section_lines in sections.items():
+            output_lines.append(f"[{section_name}]")
+            output_lines.extend(section_lines)
+            output_lines.append("")
+
+        config_path.write_text("\n".join(output_lines), encoding="utf-8")
 
     # ── Internal helpers ─────────────────────────────────────────────────────
 

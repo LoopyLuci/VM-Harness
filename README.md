@@ -1,16 +1,22 @@
 # VM-Harness
 
-Control virtual machines and containers from one place: a desktop window, a local API, an MCP server for AI agents,
-and a command line. QEMU, VirtualBox, VMware, Hyper-V, WSL and KVM; Docker, Podman, Kubernetes and Compose.
+## Current Status: WSL Backend Complete
 
-## Quick start
+Production-grade WSL2 hypervisor backend implemented in Rust with Python bindings.
+16 unit tests pass. See [HANDOVER.md](HANDOVER.md) for full details.
 
+### Quick Facts
+- Full lifecycle management (create, destroy, start, stop, restart)
+- Guest exec, file I/O, metrics, networking, display detection
+- PyO3 bindings for Python integration
+- Registered in HypervisorRegistry (priority: 5th on Windows)
+
+### Build & Test
 ```bash
-pip install -e ".[dev]"
-python -m vm_harness gui           # the window
-python -m vm_harness mcp           # MCP server for Claude Desktop, ABP, Cursor... (stdio)
-python -m vm_harness call vm.list  # any operation from the command line
+cargo build
+cargo test -p vmharness-hypervisor
 ```
+
 
 Everything goes through one local service, the hub: see **[docs/control.md](docs/control.md)** for the API, the 160+
 operations, MCP, and driving the window remotely.

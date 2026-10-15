@@ -35,6 +35,7 @@ class VMDisplayType(str, Enum):
     GTK = "gtk"
     NONE = "none"
     SPICE = "spice"
+    RDP = "rdp"
 
 
 class VMAccelerationType(str, Enum):

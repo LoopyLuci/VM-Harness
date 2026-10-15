@@ -2,3 +2,15 @@
 name = "vmharness-hypervisor"
 version.workspace = true
 edition = "2024"
+
+[dependencies]
+vmharness-core = { path = "../core" }
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = "0.1"
+uuid = { workspace = true }
+chrono = { workspace = true }
+which = "7"

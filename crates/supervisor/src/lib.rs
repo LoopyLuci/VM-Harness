@@ -1,6 +1,8 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+pub mod wsl_backend;
+
 #[pyclass]
 pub struct QemuSupervisor {
     name: String,
@@ -71,5 +73,6 @@ impl QemuSupervisor {
 #[pymodule]
 fn vmharness_supervisor(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QemuSupervisor>()?;
+    m.add_class::<wsl_backend::PyWslBackend>()?;
     Ok(())
 }

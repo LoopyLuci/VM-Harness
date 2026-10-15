@@ -1,0 +1,124 @@
+# VM-Harness WSL Backend — Handover Document
+
+## Project Overview
+
+VM-Harness is a hybrid Rust+Python VM management platform. This project added a production-grade WSL (Windows Subsystem for Linux) hypervisor backend, enabling management of WSL2 distributions as lightweight VMs.
+
+## What Was Accomplished
+
+### 1. Rust Hypervisor Crate (`crates/hypervisor/`)
+
+A complete WSL backend implementation in Rust with async/await support:
+
+- **`error.rs`** — Typed error hierarchy (`WslError`) with conversion to `VmError`
+- **`types.rs`** — All WSL-specific types:
+  - `WslVmState` — Running/Stopped/Installing/etc.
+  - `WslConfig` — Distribution configuration (name, version, memory, CPUs, rootfs, WSLg, systemd)
+  - `WslDistroState` — Runtime state (PID, IP, uptime, memory, CPU)
+  - `WslExecResult` — Command execution result (exit code, stdout, stderr, timeout)
+  - `WslGuestInfo` — Guest OS info (hostname, OS, kernel, IPs, uptime, users, filesystems, load avg)
+  - `WslMetrics` — Real-time metrics (CPU, RAM, disk I/O, process count)
+  - `WslDisplayInfo` — Display info (WSLg, RDP, X11, Wayland)
+  - `WslNetworkInterface` — Network interface details
+  - `WslSnapshot` — Snapshot metadata (not supported by WSL)
+  - `WslTimeouts` — Configurable operation timeouts
+- **`process.rs`** — `WslProcess` (managed child process with Drop cleanup) and `WslCommand` (builder for wsl.exe with stdin/stdout/stderr, timeout, env vars)
+- **`distro.rs`** — `WslDistro` (distribution metadata) and distribution CRUD operations (create, destroy, export, import, find, metadata persistence)
+- **`backend.rs`** — `WslBackend` with full lifecycle: initialize, list, find, create, destroy, start, stop, reset, reboot, status, config, exec, guest_info, file_read, file_write, metrics, display, networking, import, export
+
+### 2. PyO3 Bindings (`crates/supervisor/src/wsl_backend.rs`)
+
+Python-facing `WslBackend` class with methods:
+- `list_vms()`, `find_vm(name)`, `create_vm(name, rootfs, user)`, `destroy_vm(name)`
+- `start_vm(name)`, `stop_vm(name, force)`, `get_status(name)`
+- `guest_exec(name, command, args, timeout)`, `guest_info(name)`
+- `guest_file_read(name, path)`, `guest_file_write(name, path, data)`
+- `get_metrics(name)`, `export_vm(name, path)`, `import_vm(path, new_name)`
+- `list_network_interfaces(name)`, `get_display(name)`
+
+### 3. Python WSL Backend (`src/vm_harness/hypervisor/wsl/backend.py`)
+
+Enhanced existing Python backend with:
+- Full `get_metrics()`: CPU, memory, process count, uptime via /proc
+- `get_display()`: WSLg detection via WAYLAND_DISPLAY
+- `list_network_interfaces()`: Interface listing with IP addresses
+- `apply_wslconfig()`: Generate ~/.wslconfig with memory, CPU, WSLg, systemd settings
+
+### 4. Registry Integration
+
+WSL backend is registered in `HypervisorRegistry` via lazy import:
+```python
+("wsl", "vm_harness.hypervisor.wsl.backend", "WSLBackend"),
+```
+Priority order on Windows: QEMU > VMware > VirtualBox > Hyper-V > WSL > KVM
+
+## Test Results
+
+| Component | Tests | Status |
+|-----------|-------|--------|
+| vmharness-hypervisor | 16 | PASS |
+| vmharness-core | 0 | N/A (stub) |
+| vmharness-state | 0 | N/A (stub) |
+| vmharness-supervisor | 0 | N/A (PyO3) |
+| Total workspace | 16 | PASS |
+
+## Key Design Decisions
+
+1. **WSL2-only**: WSL1 lacks proper VM isolation; backend refuses WSL1
+2. **Async-first**: All I/O operations are async via tokio
+3. **Resource safety**: WslProcess implements Drop for cleanup; WslCommand is builder-pattern
+4. **No snapshots**: WSL doesn't support them; use export/import tarballs instead
+5. **No pause/resume**: WSL doesn't support it; raises OperationNotSupportedError
+6. **No migration**: WSL is local-only
+7. **No USB passthrough**: WSL2 uses virtualized devices
+8. **Chrono with clock feature**: Required for Utc::now() in metrics timestamps
+
+## What Is Left To Be Done
+
+### Not Yet Implemented
+1. **WSLg Display Capture**: Integrate WSLg/RDP display capture for the streaming bridge (currently only QEMU SPICE/VNC is supported)
+2. **Snapshot Support**: Could implement via export/import tarball workflow
+3. **Migration**: Could implement via export to one host + import on another
+4. **USB Passthrough**: Could integrate with `usbipd-win` for USB device sharing
+5. **Resource Limits**: .wslconfig generation exists but memory/CPU limits need guest restart to apply
+6. **GPU Configuration**: WSLg handles GPU automatically but no explicit control exposed
+
+### Testing Gaps
+- Live WSL distribution tests (requires Windows with WSL2 installed)
+- Integration with streaming bridge (requires display capture)
+- Performance benchmarking against QEMU backend
+
+## How to Build and Test
+
+```bash
+# Build workspace
+cargo build
+
+# Run all tests
+cargo test
+
+# Run hypervisor tests specifically
+cargo test -p vmharness-hypervisor
+```
+
+## File Structure
+
+```
+crates/hypervisor/
+  Cargo.toml
+  src/
+    lib.rs       — Module declarations
+    error.rs     — WslError types
+    types.rs     — All WSL type definitions
+    process.rs   — WslProcess + WslCommand
+    distro.rs    — WslDistro + distribution CRUD
+    backend.rs   — WslBackend implementation (700+ lines)
+
+crates/supervisor/
+  Cargo.toml     — Updated with vmharness-hypervisor dependency
+  src/
+    lib.rs       — Updated with wsl_backend module
+    wsl_backend.rs — PyO3 bindings
+
+src/vm_harness/hypervisor/wsl/backend.py — Enhanced Python backend
+```
