@@ -80,10 +80,11 @@ def test_resize_stress_grips_positioned():
 
         # Check grips exist and are within window bounds
         if hasattr(window, '_grips') and len(window._grips) >= 8:
+            actual_w, actual_h = window.width(), window.height()
             for grip in window._grips[:8]:
                 g = grip.geometry()
-                assert g.x() >= -1 and g.x() <= w + 1, f"Grip x={g.x()} out of bounds (w={w})"
-                assert g.y() >= -1 and g.y() <= h + 1, f"Grip y={g.y()} out of bounds (h={h})"
+                assert g.x() >= -1 and g.x() <= actual_w + 1, f"Grip x={g.x()} out of bounds (w={actual_w})"
+                assert g.y() >= -1 and g.y() <= actual_h + 1, f"Grip y={g.y()} out of bounds (h={actual_h})"
 
     window.close()
 

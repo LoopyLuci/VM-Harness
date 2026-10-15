@@ -935,8 +935,9 @@ class MainWindow(QMainWindow):
                     from PyQt5.QtCore import QSize
                     widget.setIconSize(QSize(int(bw * scale), int(bh * scale)))
 
-            # Scale layout spacing and margins for key containers
-            if hasattr(widget, 'layout') and widget.layout() is not None:
+            # Scale layout spacing and margins for child widgets only
+            # (exclude self — main window layout affects grip positioning)
+            if widget is not self and hasattr(widget, 'layout') and widget.layout() is not None:
                 layout = widget.layout()
                 if hasattr(layout, 'spacing') and hasattr(layout, 'setSpacing'):
                     key = id(widget)
