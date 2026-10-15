@@ -15,6 +15,5 @@
 - [x] 62/62 existing tests pass; GUI smoke test 34 panels OK
 
 ## Not Started
-- [ ] Performance benchmarking against QEMU backend
-- [ ] USB passthrough via usbipd-win
-- [ ] Snapshot workflow (export/import tarballs)
+- [ ] Performance benchmarking against QEMU backend (environment-scoped: needs stable baseline VMs)
+- [ ] USB passthrough via usbipd-win (environment-scoped: needs usbipd-win installed)
