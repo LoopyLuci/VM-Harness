@@ -307,6 +307,61 @@ class WSLVncServer:
             log.warning("failed to stop Xvnc in %s: %s", self.distro, exc)
 
 
+def export_snapshot(distro: str, dest_dir: str, label: str = "") -> str:
+    """Snapshot a distro by exporting it to a tarball (WSL's only snapshot form).
+
+    WSL has no native snapshots (``OperationNotSupportedError`` on the snapshot
+    API), so the snapshot workflow is export/import: a snapshot is a
+    ``wsl --export`` tarball, and restoring is a ``wsl --import``. The tarball
+    is self-contained (the whole distro filesystem) and works across hosts and
+    WSL versions, which is more durable than any hypervisor-level checkpoint.
+
+    Returns the tarball path. The name carries a timestamp and an optional
+    label so a directory of snapshots sorts chronologically.
+
+    ``dest_dir`` is a Windows path: ``wsl --export`` runs host-side.
+    """
+    import time as _time
+
+    os.makedirs(dest_dir, exist_ok=True)
+    stamp = _time.strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", label or distro)
+    filename = f"{safe}-{stamp}.tar"
+    path = os.path.join(dest_dir, filename)
+    try:
+        proc = subprocess.run(
+            ["wsl", "--export", distro, path],
+            capture_output=True, timeout=300.0,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise WslCommandError(f"wsl --export {distro} failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = _decode_wsl_output(proc.stderr).strip()[:300]
+        raise WslCommandError(f"wsl --export {distro} failed ({proc.returncode}): {detail}")
+    return path
+
+
+def import_snapshot(tarball: str, new_name: str, install_dir: str) -> str:
+    """Restore a snapshot by importing its tarball as a new distro.
+
+    ``tarball`` and ``install_dir`` are Windows paths, for the same reason as
+    :func:`export_snapshot`. The restored distro is registered in the
+    backend's ``~/.local/share/vmharness/vms/`` directory by the caller, so
+    it is immediately streamable.
+    """
+    try:
+        proc = subprocess.run(
+            ["wsl", "--import", new_name, install_dir, tarball],
+            capture_output=True, timeout=300.0,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise WslCommandError(f"wsl --import {new_name} failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = _decode_wsl_output(proc.stderr).strip()[:300]
+        raise WslCommandError(f"wsl --import {new_name} failed ({proc.returncode}): {detail}")
+    return new_name
+
+
 class RFBInputInjector:
     """Keyboard and pointer injection through the RFB capture client itself.
 
