@@ -94,6 +94,7 @@ class TitleBar(QWidget):
 
         # App name
         title_label = QLabel("VM-Harness")
+        title_label.setAccessibleName("VM-Harness application title")
         title_label.setStyleSheet(
             "color: " + T.TEXT_PRIMARY + ";"
             "font-size: " + str(T.FS_LG) + "px; "
@@ -211,6 +212,7 @@ class Sidebar(QWidget):
         self._current = "dashboard"
         self.setMinimumWidth(160)
         self.setMaximumWidth(280)
+        self.setAccessibleName("Sidebar navigation panel")
         self.setStyleSheet("""
             Sidebar {
                 background: #0f172a;
@@ -521,7 +523,7 @@ class MainWindow(QMainWindow):
 
         # Create tray icon
         self.tray_icon = QSystemTrayIcon(self)
-        self.tray_icon.setToolTip("VM-Harness — Running")
+        self._update_tray_tooltip()
 
         # Create icon programmatically (purple circle with "V")
         pixmap = QPixmap(64, 64)
@@ -551,6 +553,29 @@ class MainWindow(QMainWindow):
         self.tray_icon.activated.connect(self._tray_activated)
         self.tray_icon.show()
 
+        # Show startup notification
+        self.tray_icon.showMessage(
+            "VM-Harness",
+            "GUI active — minimized to tray.",
+            QSystemTrayIcon.Information,
+            2000,
+        )
+
+    def _update_tray_tooltip(self):
+        """Update tray icon tooltip to reflect current VM state."""
+        if self.tray_icon is None:
+            return
+        # Determine VM state from status indicators
+        state = "Disconnected"
+        try:
+            from gui.widgets import StatusIndicator
+            dot = self.findChild(StatusIndicator)
+            if dot:
+                state = dot.text() or "Unknown"
+        except Exception:
+            pass
+        self.tray_icon.setToolTip(f"VM-Harness — {state}")
+
     def _restore_from_tray(self):
         """Restore window from system tray."""
         self.showNormal()
@@ -559,13 +584,14 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _tray_activated(self, reason):
-        """Handle tray icon activation — only restore on double-click."""
-        # Explicitly ignore all activation reasons except DoubleClick
-        # On Windows, setContextMenu() can cause single-click to emit Trigger
-        if reason == QSystemTrayIcon.DoubleClick:
+        """Handle tray icon activation — restore on single-click or double-click."""
+        if reason == QSystemTrayIcon.Trigger:
+            # Single-click: restore window
             self._restore_from_tray()
-        # All other reasons (Trigger, MiddleClick, Context, Unknown) → ignore
-        # Do NOT call any action for single-click
+        elif reason == QSystemTrayIcon.DoubleClick:
+            # Double-click: restore window
+            self._restore_from_tray()
+        # MiddleClick, Context, Unknown → ignore
 
     def attach_hub(self, start_hub: bool = True):
         """Attach to the VM-Harness hub so the API, the MCP server and ABP can drive this window (gui.* operations).

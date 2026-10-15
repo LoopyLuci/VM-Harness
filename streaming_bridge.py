@@ -2016,8 +2016,18 @@ class StreamingBridge:
                 return ws
 
         # Only an authenticated client is ever visible to the rest of the server.
+        # Enforce connection limit: max 5 concurrent clients per pairing token.
+        MAX_CLIENTS = 5
+        if len(self.clients) >= MAX_CLIENTS:
+            await self._send_json(session, {
+                "type": "error",
+                "message": f"connection_limit_reached: max {MAX_CLIENTS} clients",
+            })
+            await session.ws.close()
+            return ws
+
         self.clients[session.client_id] = session
-        log.info("stream client connected: %s", session.client_id)
+        log.info("stream client connected: %s (%d/%d)", session.client_id, len(self.clients), MAX_CLIENTS)
         try:
             await self._run_stream(session)
         except Exception as exc:  # pragma: no cover - defensive

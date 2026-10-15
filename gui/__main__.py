@@ -7,6 +7,7 @@ import sys
 import signal
 import atexit
 import logging
+import logging.handlers
 import argparse
 import time
 from pathlib import Path
@@ -72,10 +73,31 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
-        logging.FileHandler(os.path.join(log_dir, "vmharness.log")),
+        logging.handlers.RotatingFileHandler(
+            os.path.join(log_dir, "vmharness.log"),
+            maxBytes=10 * 1024 * 1024,  # 10 MB
+            backupCount=5,
+            encoding="utf-8",
+        ),
     ],
 )
 logger = logging.getLogger("vmharness.gui")
+
+# ── Structured tracing (structlog if available) ───────────────────────────────
+try:
+    import structlog
+    structlog.configure(
+        processors=[
+            structlog.processors.TimeStamper(fmt="iso"),
+            structlog.processors.add_log_level,
+            structlog.processors.JSONRenderer(),
+        ],
+        logger_factory=structlog.PrintLoggerFactory(),
+        wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
+    )
+    trace = structlog.get_logger("vmharness.trace")
+except ImportError:
+    trace = logger  # fallback to standard logger
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Single-instance lock — kernel32 named mutex (Windows) + file fallback

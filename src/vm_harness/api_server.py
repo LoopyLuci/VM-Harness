@@ -761,6 +761,52 @@ class QMCMApiServer:
             headers={"Content-Disposition": "attachment; filename=vmharness_public_key.pem"},
         )
 
+    async def _handle_rotate_key(self, request: web.Request) -> web.Response:
+        """POST /api/v1/auth/rotate-key — rotate the Ed25519 signing key.
+
+        Generates a new key pair, backs up the old key with a timestamp,
+        and replaces the active key. All previously paired devices will
+        need to re-pair (their tokens are signed with the old key).
+        """
+        ctx = await self._require_tailscale_or_auth(request)
+
+        import shutil
+        from datetime import datetime
+
+        key_file = self._signing_key_dir / _SIGNING_KEY_FILE
+
+        # Back up old key
+        if key_file.exists():
+            backup_name = f".vmharness_signing_key.backup.{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+            backup_file = self._signing_key_dir / backup_name
+            try:
+                shutil.copy2(key_file, backup_file)
+                backup_file.chmod(0o600)
+            except OSError:
+                pass
+
+        # Generate new key
+        new_key = ed25519.Ed25519PrivateKey.generate()
+        try:
+            key_file.write_bytes(new_key.private_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PrivateFormat.Raw,
+                encryption_algorithm=serialization.NoEncryption(),
+            ))
+            key_file.chmod(0o600)
+        except OSError as e:
+            raise web.HTTPInternalServerError(text=json.dumps({"error": f"key_write_failed: {e}"}))
+
+        # Update in-memory key
+        self._signing_key = new_key
+        self._public_key = new_key.public_key()
+
+        await self._audit(ctx, "key_rotate", json.dumps({"backed_up": True}), "ok")
+        return web.json_response({
+            "rotated": True,
+            "new_public_key": self.get_public_key_pem(),
+        })
+
     # -- dashboard + VMs --
 
     async def _handle_dashboard(self, request: web.Request) -> web.Response:
@@ -1233,6 +1279,10 @@ class QMCMApiServer:
 
         app.middlewares.append(json_error_middleware)
 
+        # Rate limiting middleware — token bucket per caller (by API key or IP)
+        from vm_harness.api.middleware.rate_limit import rate_limit_middleware
+        app.middlewares.append(rate_limit_middleware)
+
         # Auth + Tailscale-IP filter middleware (applied to all non-pairing routes)
         @web.middleware
         async def api_auth_middleware(request: web.Request, handler: Callable) -> web.StreamResponse:
@@ -1252,6 +1302,7 @@ class QMCMApiServer:
         app.router.add_get("/api/v1/auth/verify", self._handle_verify)
         app.router.add_post("/api/v1/auth/revoke", self._handle_revoke)
         app.router.add_get("/api/v1/auth/public-key", self._handle_public_key)
+        app.router.add_post("/api/v1/auth/rotate-key", self._handle_rotate_key)
 
         app.router.add_get("/api/v1/", self._handle_dashboard)
         app.router.add_get("/api/v1/vms", self._handle_vms_list)

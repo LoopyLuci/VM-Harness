@@ -79,6 +79,48 @@ class AlertRule:
     last_state: str = "ok"
     last_fired: Optional[datetime] = None
 
+class RingBuffer:
+    """Fixed-size circular buffer for real-time metrics.
+
+    Replaces unbounded Vec growth for live metric display. When the buffer
+    is full, the oldest entry is overwritten. Thread-safe via a lock.
+    """
+
+    def __init__(self, capacity: int = 3600):
+        self._capacity = capacity
+        self._buffer: List[Any] = []
+        self._index = 0
+        self._lock = threading.Lock()
+
+    def append(self, item: Any) -> None:
+        with self._lock:
+            if len(self._buffer) < self._capacity:
+                self._buffer.append(item)
+            else:
+                self._buffer[self._index] = item
+            self._index = (self._index + 1) % self._capacity
+
+    def get_all(self) -> List[Any]:
+        with self._lock:
+            if len(self._buffer) < self._capacity:
+                return list(self._buffer)
+            # Return in chronological order (oldest first)
+            return self._buffer[self._index:] + self._buffer[:self._index]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buffer.clear()
+            self._index = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._buffer)
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+
 
 @dataclass
 class AlertEvent:
