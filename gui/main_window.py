@@ -848,7 +848,13 @@ class MainWindow(QMainWindow):
                 )
 
     def _apply_dpi_scaling(self):
-        """Apply DPI-aware scaling to all child widgets."""
+        """Apply DPI-aware scaling to all child widgets.
+
+        Fonts are scaled from the widget's BASE point size (cached on first
+        pass) — never from the current size — because resizeEvent fires
+        repeatedly and multiplying the live size would compound on every
+        resize.
+        """
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QApplication
 
@@ -867,21 +873,37 @@ class MainWindow(QMainWindow):
         # Clamp to reasonable range
         scale = max(0.8, min(scale, 2.0))
 
+        # Base font sizes are captured once per widget (keyed by id) so that
+        # repeated invocations always scale from the same starting point.
+        if not hasattr(self, "_dpi_base_fonts"):
+            self._dpi_base_fonts = {}
+        if not hasattr(self, "_dpi_base_icons"):
+            self._dpi_base_icons = {}
+
         # Apply to all child widgets
         for widget in self.findChildren(QWidget):
-            # Scale font sizes
+            # Scale font sizes from the cached base size
             font = widget.font()
             base_size = font.pointSizeF()
             if base_size > 0:
-                font.setPointSizeF(base_size * scale)
-                widget.setFont(font)
+                key = id(widget)
+                if key not in self._dpi_base_fonts:
+                    self._dpi_base_fonts[key] = base_size
+                scaled = self._dpi_base_fonts[key] * scale
+                if abs(font.pointSizeF() - scaled) > 0.01:
+                    font.setPointSizeF(scaled)
+                    widget.setFont(font)
 
-            # Scale icons
+            # Scale icons from the cached base icon size
             if hasattr(widget, 'iconSize') and hasattr(widget, 'setIconSize'):
                 current = widget.iconSize()
                 if hasattr(current, 'width') and hasattr(current, 'height'):
+                    key = id(widget)
+                    if key not in self._dpi_base_icons:
+                        self._dpi_base_icons[key] = (current.width(), current.height())
+                    bw, bh = self._dpi_base_icons[key]
                     from PyQt5.QtCore import QSize
-                    widget.setIconSize(QSize(int(current.width() * scale), int(current.height() * scale)))
+                    widget.setIconSize(QSize(int(bw * scale), int(bh * scale)))
 
     def resizeEvent(self, event):
         """Handle window resize events."""

@@ -181,8 +181,9 @@ When auth is enabled, the server would require an API key. In GUI mode, this is 
 | Identity authenticity | OK | pyproject.toml declares name, version, license, author |
 
 **Overall security posture: CLEAN.** No secrets flow into tool functions. No injection
-vectors found. The credential store uses proper encryption. The only improvement worth
-making is changing the fixed PBKDF2 salt to a random per-installation salt.
+vectors found. The credential store uses proper encryption. The fixed PBKDF2 salt has been
+replaced with a random per-installation salt (persisted in the store JSON, legacy stores
+still decrypt via the legacy-salt fallback).
 
 ---
 

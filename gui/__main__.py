@@ -78,10 +78,17 @@ logging.basicConfig(
 logger = logging.getLogger("vmharness.gui")
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Single-instance lock — file-based with PID check
+# Single-instance lock — kernel32 named mutex (Windows) + file fallback
 # ═══════════════════════════════════════════════════════════════════════════════
+# A named mutex is auto-released by the kernel when the process dies (even on
+# SIGKILL), so it cannot go stale the way a lock file can. The file lock below
+# is kept only as a fallback for non-Windows platforms.
+
+_MUTEX_NAME = "Global\\VMHarnessSingleInstanceMutex"
 _LOCK_DIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'VM-Harness')
 _LOCK_FILE = os.path.join(_LOCK_DIR, 'instance.lock')
+
+_mutex_handle = None  # Held for the process lifetime so the OS releases it
 
 
 def _is_pid_running(pid: int) -> bool:
@@ -95,13 +102,105 @@ def _is_pid_running(pid: int) -> bool:
     return False
 
 
+def _activate_existing_window() -> bool:
+    """Bring an already-running VM-Harness window to the foreground.
+
+    Best-effort: finds the main window by class/title and restores it.
+    Returns True if a window was found and activated.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        FindWindowW = user32.FindWindowW
+        FindWindowW.restype = wintypes.HWND
+        FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+
+        # Qt registers frameless windows under the Qt5152QWindowIcon class,
+        # so match by title only (class name varies by Qt version).
+        hwnd = FindWindowW(None, "VM-Harness")
+        if not hwnd:
+            return False
+
+        SW_RESTORE = 9
+        ShowWindow = user32.ShowWindow
+        ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        ShowWindow(hwnd, SW_RESTORE)
+
+        # SetForegroundWindow can fail silently if we don't own the foreground;
+        # attach to the foreground thread first (the standard workaround).
+        try:
+            kernel32 = ctypes.windll.kernel32
+            GetCurrentThreadId = kernel32.GetCurrentThreadId
+            GetWindowThreadProcessId = user32.GetWindowThreadProcessId
+            GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            foreground = user32.GetForegroundWindow()
+            fg_pid = wintypes.DWORD()
+            fg_thread = GetWindowThreadProcessId(foreground, ctypes.byref(fg_pid))
+            my_thread = GetCurrentThreadId()
+            if fg_thread != my_thread:
+                AttachThreadInput = user32.AttachThreadInput
+                AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+                AttachThreadInput(fg_thread, my_thread, True)
+                user32.SetForegroundWindow(hwnd)
+                AttachThreadInput(fg_thread, my_thread, False)
+            else:
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def _acquire_single_instance() -> bool:
-    """Acquire single-instance lock via file-based PID check."""
-    global _lock_file
-    
+    """Acquire the single-instance lock.
+
+    Primary mechanism (Windows): a kernel32 named mutex. Windows releases it
+    automatically when the process exits, so there is no stale-lock race.
+    Fallback (non-Windows, or if the mutex cannot be created): a lock file
+    with a PID liveness check.
+    """
+    global _mutex_handle
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            # use_last_error=True makes ctypes capture the real GetLastError,
+            # which a plain windll handle does NOT do — without it,
+            # ERROR_ALREADY_EXISTS is silently lost and cross-instance
+            # blocking fails.
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            CreateMutexW = kernel32.CreateMutexW
+            CreateMutexW.restype = wintypes.HANDLE
+            CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            GetLastError = kernel32.GetLastError
+            GetLastError.restype = wintypes.DWORD
+
+            handle = CreateMutexW(None, True, _MUTEX_NAME)
+            last_error = GetLastError()
+            ERROR_ALREADY_EXISTS = 183
+
+            if not handle:
+                _log_debug(f"CreateMutexW failed (error {last_error}) — falling back to file lock")
+            elif last_error == ERROR_ALREADY_EXISTS:
+                # Another live instance (a different process) holds the mutex.
+                _log_debug("Mutex already held — another instance is running")
+                _activate_existing_window()
+                return False
+            else:
+                _mutex_handle = handle  # Hold for process lifetime
+                _log_debug(f"Single-instance mutex acquired (PID {os.getpid()})")
+                return True
+        except Exception as e:
+            _log_debug(f"Mutex path failed: {e} — falling back to file lock")
+
+    # ── File-based fallback ────────────────────────────────────────────────────
     os.makedirs(_LOCK_DIR, exist_ok=True)
-    
-    # Check if lock file exists and if the PID in it is still running
+
     if os.path.exists(_LOCK_FILE):
         try:
             with open(_LOCK_FILE, 'r') as f:
@@ -113,8 +212,7 @@ def _acquire_single_instance() -> bool:
                 _log_debug(f"Stale lock from PID {old_pid} (not running)")
         except (ValueError, IOError):
             pass
-    
-    # Create/overwrite lock file with our PID
+
     try:
         with open(_LOCK_FILE, 'w') as f:
             f.write(str(os.getpid()))
@@ -126,13 +224,51 @@ def _acquire_single_instance() -> bool:
 
 
 def _release_lock():
-    """Release the single-instance lock."""
+    """Release the single-instance lock (mutex handle + lock file)."""
+    global _mutex_handle
+    try:
+        if _mutex_handle:
+            import ctypes
+            ctypes.windll.kernel32.ReleaseMutex(_mutex_handle)
+            ctypes.windll.kernel32.CloseHandle(_mutex_handle)
+            _mutex_handle = None
+            _log_debug("Mutex released")
+    except Exception as e:
+        _log_debug(f"Failed to release mutex: {e}")
     try:
         if os.path.exists(_LOCK_FILE):
             os.remove(_LOCK_FILE)
             _log_debug("Lock released")
     except Exception as e:
         _log_debug(f"Failed to release lock: {e}")
+
+
+def _enable_dpi_awareness() -> None:
+    """Enable Per-Monitor V2 DPI awareness BEFORE QApplication is created.
+
+    Without this, Windows DPI-virtualizes the process and the GUI renders
+    tiny on high-DPI displays. Must run before any Qt call.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        shcore = ctypes.windll.shcore
+        # 2 = PROCESS_PER_MONITOR_DPI_AWARE
+        result = shcore.SetProcessDpiAwareness(2)
+        if result == 0:
+            _log_debug("Per-Monitor V2 DPI awareness enabled")
+            return
+        _log_debug(f"SetProcessDpiAwareness returned {result} — falling back")
+    except Exception as e:
+        _log_debug(f"SetProcessDpiAwareness unavailable: {e}")
+    try:
+        # Last resort: system-DPI aware (Vista+)
+        ctypes.windll.user32.SetProcessDPIAware()
+        _log_debug("System DPI awareness enabled (fallback)")
+    except Exception as e:
+        _log_debug(f"SetProcessDPIAware failed: {e}")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -149,6 +285,9 @@ def main():
         return
 
     _log_debug("Starting GUI")
+
+    # Per-Monitor V2 DPI awareness MUST be set before QApplication is created
+    _enable_dpi_awareness()
 
     # Parse args
     parser = argparse.ArgumentParser(description="VM-Harness GUI")
@@ -192,7 +331,15 @@ def main():
     logger.info("Starting VM-Harness GUI")
     from PyQt5.QtWidgets import QApplication
     from gui.main_window import MainWindow
-    
+
+    # High-DPI scaling MUST be set before the QApplication is constructed
+    try:
+        from PyQt5.QtCore import Qt
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    except Exception as e:
+        _log_debug(f"High-DPI attribute unavailable: {e}")
+
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()

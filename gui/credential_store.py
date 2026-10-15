@@ -26,6 +26,10 @@ from cryptography.hazmat.backends import default_backend
 
 logger = logging.getLogger("vmharness.credentials")
 
+# Legacy fixed salt — retained ONLY to decrypt stores created before the
+# random-salt migration. New stores get a random per-installation salt.
+_LEGACY_SALT = b"vmharness-salt-2026"
+
 
 class Credential:
     """A single stored credential with decrypted value.
@@ -86,6 +90,7 @@ class CredentialStore:
         self._fernet: Fernet | None = None
         self._credentials: dict[str, dict[str, Any]] = {}  # cid -> data
         self._name_index: dict[str, str] = {}  # name -> cid
+        self._salt: bytes | None = None  # Resolved in _load()
         self._load()
 
     @staticmethod
@@ -122,8 +127,8 @@ class CredentialStore:
                 self._fernet = Fernet(key)
             return
 
-        # Derive key from password using PBKDF2
-        salt = b"vmharness-salt-2026"  # Fixed salt — user should change in production
+        # Derive key from password using PBKDF2 with a per-installation salt
+        salt = self._get_or_create_salt()
         kdf = PBKDF2HMAC(
             algorithm=hashes.SHA256(),
             length=32,
@@ -136,7 +141,13 @@ class CredentialStore:
         self._fernet = Fernet(key)
 
     def _load(self) -> None:
-        """Load credentials from the encrypted store."""
+        """Load credentials from the encrypted store.
+
+        Resolves the PBKDF2 salt: stores created before the random-salt
+        migration keep the legacy fixed salt (backward compatible); new
+        stores get a random per-installation salt persisted alongside the
+        credentials on first save.
+        """
         if not self._store_path.exists():
             self._credentials = {}
             self._name_index = {}
@@ -149,20 +160,44 @@ class CredentialStore:
             for cid, entry in self._credentials.items():
                 name = entry.get("name", "")
                 self._name_index[name] = cid
+            # Salt resolution: persisted salt → legacy salt for old stores
+            stored_salt = data.get("salt")
+            if stored_salt:
+                try:
+                    self._salt = base64.b64decode(stored_salt)
+                except Exception:
+                    self._salt = _LEGACY_SALT
+            else:
+                # Pre-migration store: values were encrypted with the fixed salt
+                self._salt = _LEGACY_SALT
         except (json.JSONDecodeError, OSError) as e:
             logger.error("Failed to load credential store: %s", e)
             self._credentials = {}
             self._name_index = {}
+
+    def _get_or_create_salt(self) -> bytes:
+        """Return the store's PBKDF2 salt, generating a random one for new stores."""
+        if self._salt is not None:
+            return self._salt
+        self._salt = os.urandom(16)
+        return self._salt
 
     def _save(self) -> None:
         """Persist credentials to disk."""
         try:
             self._store_path.parent.mkdir(parents=True, exist_ok=True)
             data = {
-                "version": 1,
+                "version": 2,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "credentials": self._credentials,
             }
+            # Persist the salt so the key can be re-derived on next load.
+            # Only needed when a master password is in use (the key-file
+            # branch below doesn't derive from the password), but persisting
+            # unconditionally keeps the format uniform.
+            if self._master_password:
+                salt = self._get_or_create_salt()
+                data["salt"] = base64.b64encode(salt).decode()
             self._store_path.write_text(json.dumps(data, indent=2))
             self._store_path.chmod(0o600)
         except OSError as e:

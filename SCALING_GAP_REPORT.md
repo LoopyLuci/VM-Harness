@@ -8,12 +8,16 @@ The application has **no High-DPI scaling awareness**, meaning fonts, widgets, a
 
 ## 🔴 CRITICAL GAPS
 
-### 1. No High-DPI Scaling Enabled
+### 1. No High-DPI Scaling Enabled — ✅ FIXED (2026-10-15)
 **File:** `gui/__main__.py` (line 76), `gui/main_window.py` (line 666)
 - `QApplication` is created without setting `Qt.AA_EnableHighDpiScaling` or `Qt.AA_UseHighDpiPixmaps`
 - No `QApplication.setAttribute()` call anywhere in the codebase
 - Without this, Qt uses 1:1 pixel mapping — on a 4K display the window will be half the expected size
-- **Fix:** Add `QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)` before `QApplication(sys.argv)`
+- **Fix applied:** `gui/__main__.py` now calls `_enable_dpi_awareness()` (Per-Monitor V2 via `shcore.SetProcessDpiAwareness(2)`, before `QApplication` construction) and sets `Qt.AA_EnableHighDpiScaling` + `Qt.AA_UseHighDpiPixmaps` before `QApplication(sys.argv)`. Verified via offscreen smoke test.
+
+### 1b. Font scaling compounds on every resize — ✅ FIXED (2026-10-15)
+- `_apply_dpi_scaling()` multiplied the widget's LIVE font size on every `resizeEvent`, compounding on repeated resizes
+- **Fix applied:** base font/icon sizes are cached per widget on first pass; all subsequent scalings multiply from the cached base. Verified: font stable at 12.5pt across 5 consecutive resizes.
 
 ### 2. All Font Sizes Are Hardcoded Pixels
 **Files:** All panel files, `gui/theme.py`, `gui/widgets.py`
