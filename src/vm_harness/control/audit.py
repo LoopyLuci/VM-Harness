@@ -6,7 +6,7 @@ secrets (passwords, tokens, keys, file contents) are never written.
 """
 from __future__ import annotations
 
-import hashlib
+import blake3
 import json
 import re
 import threading
@@ -53,7 +53,7 @@ class AuditLog:
         with self._lock:
             entry = {"ts": time.time(), "operation": operation, "args": redact(args), "client": client, "ok": ok,
                      "error": error[:500], "duration_s": round(duration_s, 3), "prev": self._last}
-            entry["hash"] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+            entry["hash"] = blake3.blake3(json.dumps(entry, sort_keys=True).encode()).hexdigest()
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
             self._last = entry["hash"]
@@ -93,7 +93,7 @@ class AuditLog:
             h = e.pop("hash", "")
             if e.get("prev") != prev:
                 return False, f"line {n}: chain broken (an entry before it was changed or removed)"
-            if hashlib.sha256(json.dumps(e, sort_keys=True).encode()).hexdigest() != h:
+            if blake3.blake3(json.dumps(e, sort_keys=True).encode()).hexdigest() != h:
                 return False, f"line {n}: entry was changed"
             prev = h
         return True, f"{len(lines)} entries, chain intact"

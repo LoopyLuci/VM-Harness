@@ -351,16 +351,25 @@ class APIKeyRegistry:
             "machine_id": payload.machine_id,
             "display_name": payload.display_name,
             "created": payload.created,
+            "expires": payload.expires,
             "source_ip": source_ip,
         }
         self._by_id[key_id] = secret_hash
         return key_id
 
     def authenticate(self, secret: str) -> dict[str, Any] | None:
-        """Return metadata for a valid API key, or None."""
+        """Return metadata for a valid API key, or None.
+
+        Rejects expired keys: if the key has an expires timestamp in the
+        past, it is treated as invalid.
+        """
         hash_val = self._hash(secret)
         meta = self._keys.get(hash_val)
         if meta is None:
+            return None
+        # Check expiry — keys with expires > 0 must not be expired
+        expires = meta.get("expires", 0)
+        if expires > 0 and expires < time.time():
             return None
         return dict(meta)  # copy
 
@@ -1289,6 +1298,8 @@ class QMCMApiServer:
             if request.path.startswith("/api/v1/auth/pair"):
                 return await handler(request)
             if request.path.startswith("/api/v1/auth/public-key"):
+                return await handler(request)
+            if request.path == "/health":
                 return await handler(request)
             ctx = await self._require_tailscale_or_auth(request)
             # Attach ctx to request for handlers to use

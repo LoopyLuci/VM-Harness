@@ -9,7 +9,7 @@ JSON logging with tamper-evident chaining.
 
 from __future__ import annotations
 
-import hashlib
+import blake3
 import json
 import logging
 import time
@@ -85,15 +85,20 @@ class AuditEntry:
             self.entry_hash = self._compute_hash()
 
     def _compute_hash(self) -> str:
-        """Compute a tamper-evident hash for this entry."""
+        """Compute a tamper-evident hash for this entry (BLAKE3, all fields)."""
         data = json.dumps({
             "id": self.entry_id,
             "type": self.event_type.value,
             "identity": self.identity,
+            "source_ip": self.source_ip,
+            "resource": self.resource,
+            "action": self.action,
+            "status": self.status,
+            "details": self.details,
             "timestamp": self.timestamp.isoformat(),
             "previous": self.previous_hash,
         }, sort_keys=True)
-        return hashlib.sha256(data.encode("utf-8")).hexdigest()
+        return blake3.blake3(data.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -301,10 +306,15 @@ class AuditLogger:
                             "id": entry["id"],
                             "type": entry["type"],
                             "identity": entry["identity"],
+                            "source_ip": entry.get("source_ip", ""),
+                            "resource": entry.get("resource", ""),
+                            "action": entry.get("action", ""),
+                            "status": entry.get("status", ""),
+                            "details": entry.get("details", {}),
                             "timestamp": entry["timestamp"],
                             "previous": entry["previous_hash"],
                         }, sort_keys=True)
-                        expected_hash = hashlib.sha256(data.encode()).hexdigest()
+                        expected_hash = blake3.blake3(data.encode()).hexdigest()
                         if expected_hash != entry.get("hash", ""):
                             return False, f"Hash mismatch in entry {entry.get('id')}"
                         previous_hash = entry["hash"]

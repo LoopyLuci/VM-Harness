@@ -905,6 +905,10 @@ class MainWindow(QMainWindow):
             self._dpi_base_fonts = {}
         if not hasattr(self, "_dpi_base_icons"):
             self._dpi_base_icons = {}
+        if not hasattr(self, "_dpi_base_spacing"):
+            self._dpi_base_spacing = {}
+        if not hasattr(self, "_dpi_base_margins"):
+            self._dpi_base_margins = {}
 
         # Apply to all child widgets
         for widget in self.findChildren(QWidget):
@@ -930,6 +934,25 @@ class MainWindow(QMainWindow):
                     bw, bh = self._dpi_base_icons[key]
                     from PyQt5.QtCore import QSize
                     widget.setIconSize(QSize(int(bw * scale), int(bh * scale)))
+
+            # Scale layout spacing and margins for key containers
+            if hasattr(widget, 'layout') and widget.layout() is not None:
+                layout = widget.layout()
+                if hasattr(layout, 'spacing') and hasattr(layout, 'setSpacing'):
+                    key = id(widget)
+                    if key not in self._dpi_base_spacing:
+                        self._dpi_base_spacing[key] = layout.spacing()
+                    layout.setSpacing(int(self._dpi_base_spacing[key] * scale))
+                if hasattr(layout, 'contentsMargins') and hasattr(layout, 'setContentsMargins'):
+                    key = (id(widget), 'margins')
+                    if key not in self._dpi_base_margins:
+                        m = layout.contentsMargins()
+                        self._dpi_base_margins[key] = (m.left(), m.top(), m.right(), m.bottom())
+                    ml, mt, mr, mb = self._dpi_base_margins[key]
+                    layout.setContentsMargins(
+                        int(ml * scale), int(mt * scale),
+                        int(mr * scale), int(mb * scale),
+                    )
 
     def resizeEvent(self, event):
         """Handle window resize events."""
