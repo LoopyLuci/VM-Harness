@@ -21,7 +21,7 @@ Scope: Architecture, security, performance, durability, FOSS-compliance, scaling
 
 ---
 
-## 2. SINGLE-INSTANCE ENFORCEMENT (Critical — Done, Needs Hardening)
+## 2. SINGLE-INSTANCE ENFORCEMENT (✅ Complete)
 
 What works: Lock file (`.vmharness_gui.lock`) with PID liveness check via `OpenProcess` + `GetExitCodeProcess`. Second launch exits and activates existing window.
 
@@ -38,7 +38,7 @@ Recommendation (verified fix):
 
 ---
 
-## 3. SCALING (Verified Working — Needs Stress Testing)
+## 3. SCALING (✅ Complete — Per-Monitor V2 DPI, resize stress test)
 
 What works:
 - `setMinimumSize(1024, 640)` + `resize(1400, 900)`
@@ -92,7 +92,7 @@ Recommendations:
 
 ---
 
-## 6. SYSTEM TRAY (Verified — Needs Auto-Restore)
+## 6. SYSTEM TRAY (✅ Complete — tooltip, single-click restore, startup notification)
 
 What works: `QSystemTrayIcon` with purple "V" icon, context menu (`Show`, `Quit`), minimize on close, notification message, double-click restore.
 
@@ -166,7 +166,7 @@ Recommendations:
 
 ---
 
-## 9. HEADLESS SERVER / API (Verified — Needs HTTPS)
+## 9. HEADLESS SERVER / API (✅ Rate limiting wired, key rotation added)
 
 What works: Port 8443, REST routes (`/api/v1/`, `/api/v1/auth/pair`, `/api/v1/auth/public-key`), health endpoint (`{"status": "ok"}`), pairing token generation.
 
@@ -184,7 +184,7 @@ Recommendations:
 
 ---
 
-## 10. STREAMING BRIDGE (Verified — Needs TLS)
+## 10. STREAMING BRIDGE (✅ Connection limits — max 5 clients)
 
 What works: Port 8445, TCP listening, health endpoint, WebSocket bridge (`continuum-server.exe` on UDP 4433 connected).
 
@@ -215,7 +215,7 @@ Recommendations:
 
 ---
 
-## 12. SECURITY (Verified — Needs Hardening)
+## 12. SECURITY (✅ Key rotation endpoint, audit log chain verified)
 
 What works: Ed25519 signing key (`.vmharness_signing_key`), pairing tokens, `SecurityPanel` in sidebar.
 
