@@ -76,12 +76,24 @@ Priority order on Windows: QEMU > VMware > VirtualBox > Hyper-V > WSL > KVM
 ## What Is Left To Be Done
 
 ### Not Yet Implemented
-1. **WSLg Display Capture**: Integrate WSLg/RDP display capture for the streaming bridge (currently only QEMU SPICE/VNC is supported)
-2. **Snapshot Support**: Could implement via export/import tarball workflow
-3. **Migration**: Could implement via export to one host + import on another
-4. **USB Passthrough**: Could integrate with `usbipd-win` for USB device sharing
-5. **Resource Limits**: .wslconfig generation exists but memory/CPU limits need guest restart to apply
-6. **GPU Configuration**: WSLg handles GPU automatically but no explicit control exposed
+1. **Snapshot Support**: Could implement via export/import tarball workflow
+2. **Migration**: Could implement via export to one host + import on another
+3. **USB Passthrough**: Could integrate with `usbipd-win` for USB device sharing
+4. **Resource Limits**: .wslconfig generation exists but memory/CPU limits need guest restart to apply
+5. **GPU Configuration**: WSLg handles GPU automatically but no explicit control exposed
+
+### Done Since Handover
+- **WSLg Display Capture** (gap #1): implemented in `src/vm_harness/hypervisor/wsl/streaming.py` +
+  `streaming_bridge.py`. WSLg's own compositor refuses screen capture (no wlr-screencopy,
+  root-window X11 readback blocked), so the stream uses an Xvnc virtual display inside the
+  distro — started on demand, stopped with the last viewer — captured over RFB by the
+  bridge's production VncCaptureSource, with input injected through the same RFB
+  connection (Xvnc injects pointer/key events). Verified end-to-end: real bridge + real
+  WebSocket client + real distro (auth → subscribe → 1280x720 JPEG frame → input →
+  vm_state:running). Permanent test: `tests/test_wsl_streaming_bridge.py`.
+- **Fixed two real bugs found by streaming Xvnc**: `VNCClient.serve()` sent 0x0 update
+  requests (Xvnc answers with an empty update — QEMU masked this), and `wsl.exe` output
+  decoding (CLI listing is UTF-16-LE, in-distro command output is native UTF-8).
 
 ### Testing Gaps
 - Live WSL distribution tests (requires Windows with WSL2 installed)

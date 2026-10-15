@@ -157,6 +157,11 @@ from vm_harness.vnc import (
     vnc_port_for_qmp_port,
 )
 from vm_harness.vnc.proto import Framebuffer
+from vm_harness.hypervisor.wsl.streaming import (
+    RFBInputInjector,
+    WSLVncServer,
+    list_running_distros,
+)
 
 try:  # Pillow is only needed to transcode PNG -> JPEG; without it, capture fails.
     from PIL import Image
@@ -237,6 +242,9 @@ CREATE_NO_WINDOW = 0x08000000
 CAPTURE_SOURCE_AUTO = "auto"
 CAPTURE_SOURCE_VNC = "vnc"
 CAPTURE_SOURCE_SCREENDUMP = "screendump"
+#: WSL distros have no QMP monitor, so their only transport is the RFB
+#: stream of the virtual display :class:`WslVncSource` manages.
+CAPTURE_SOURCE_WSL_VNC = "wsl_vnc"
 CAPTURE_SOURCES = (CAPTURE_SOURCE_AUTO, CAPTURE_SOURCE_VNC, CAPTURE_SOURCE_SCREENDUMP)
 DEFAULT_CAPTURE_SOURCE = CAPTURE_SOURCE_AUTO
 CAPTURE_SOURCE_ENV = "VMHARNESS_CAPTURE_SOURCE"
@@ -405,11 +413,16 @@ class VMTarget:
     :func:`vm_harness.vnc.display.vnc_port_for_qmp_port`. It is 0 when the VM has
     no RFB display, which is not an error -- it is the signal to capture by
     screendump instead.
+
+    ``backend`` distinguishes QEMU targets (which have a QMP monitor) from WSL
+    targets (which have none -- see :class:`WslVncSource`). It selects the
+    capture source in ``_build_source`` and never reaches the wire.
     """
     name: str
     qmp_uri: str
     password: str = ""
     vnc_port: int = 0
+    backend: str = "qemu"
 
 
 class VMRegistry:
@@ -437,15 +450,37 @@ class VMRegistry:
         return data if isinstance(data, dict) else None
 
     def list_targets(self) -> List[VMTarget]:
-        """Every VM in the registry that has a reachable QMP endpoint."""
+        """Every VM in the registry that has a reachable QMP endpoint,
+        plus every running WSL distro (whose stream comes up on demand).
+        """
         targets: List[VMTarget] = []
         if not self._vms_dir.is_dir():
-            return targets
-        for config_file in sorted(self._vms_dir.glob("*.json")):
-            target = self._target_for(config_file)
-            if target is not None:
-                targets.append(target)
+            targets = []
+        else:
+            for config_file in sorted(self._vms_dir.glob("*.json")):
+                target = self._target_for(config_file)
+                if target is not None:
+                    targets.append(target)
+        targets.extend(self._wsl_targets())
         return targets
+
+    def _wsl_targets(self) -> List[VMTarget]:
+        """Running WSL distros as streamable targets.
+
+        Deliberately cheap: this runs on every ``vm_list`` request, so it
+        only asks ``wsl -l -v`` who is running and never starts anything.
+        The Xvnc display is created by :class:`WslVncSource` when a client
+        actually subscribes, which is the moment a listener is needed.
+        """
+        try:
+            distros = list_running_distros()
+        except Exception as exc:  # noqa: BLE001 - enumeration must never break listing
+            log.warning("WSL enumeration failed: %s", exc)
+            return []
+        return [
+            VMTarget(name=distro, qmp_uri="", vnc_port=0, backend="wsl")
+            for distro in distros
+        ]
 
     def list_vms(self) -> List[str]:
         """VM names, sorted, for ``{"type":"vm_list"}``."""
@@ -1372,6 +1407,121 @@ class VncCaptureSource(VMStreamSource):
                 log.debug("RFB stall check for %s did not succeed: %s", self.target.name, exc)
 
 
+class _NoQMPClient:
+    """The stand-in "monitor" a WSL distro does not have.
+
+    :class:`WslVncSource` never uses QMP -- run state comes from ``wsl -l -v``
+    and input rides the RFB connection -- but the base class still touches
+    ``client()`` in two places (discarding a dead connection, and the stall
+    watchdog, which WSL overrides to a no-op). This object answers both with
+    "nothing to do" instead of opening a QMP socket to a distro that has none.
+    """
+
+    is_connected = True
+
+    async def disconnect(self) -> None:
+        return None
+
+    async def send(self, command: str, args: Optional[dict] = None) -> dict:
+        return {}
+
+
+class WslVncSource(VncCaptureSource):
+    """A WSL distro's virtual X display, captured over RFB with no QMP anywhere.
+
+    WSL distros have no monitor socket: run state comes from ``wsl -l -v``,
+    and input is injected through the RFB connection itself (Xvnc injects
+    pointer/key events into its virtual display) by :class:`RFBInputInjector`.
+    The Xvnc process is managed — started on first subscribe, stopped on last
+    unsubscribe — by :class:`~vm_harness.hypervisor.wsl.streaming.WSLVncServer`.
+
+    What a client sees is indistinguishable from a QEMU VNC console: the same
+    WebSocket protocol, the same JPEG frames, the same input messages. The
+    difference is on the guest side — apps must run on the virtual display
+    (``wsl -d <distro> -- env DISPLAY=:99 xterm``), not on the distro's own
+    WSLg desktop, whose compositor refuses screen capture by design.
+    """
+
+    transport = CAPTURE_SOURCE_WSL_VNC
+
+    def __init__(
+        self,
+        target: VMTarget,
+        vnc_server: "WSLVncServer",
+        client_factory: Optional[Callable[[str], Any]] = None,
+        capture_fps: int = MAX_FPS,
+        tablet_device: Optional[str] = None,
+        vnc_client_factory: Optional[Callable[..., Any]] = None,
+        frame_interval: float = VNC_FRAME_REQUEST_INTERVAL,
+        vnc_host: str = VNC_BIND_HOST,
+    ) -> None:
+        # The target's vnc_port is 0 in the registry (the server is started
+        # here, at the moment a listener is actually needed).
+        started_port = vnc_server.ensure_running()
+        target = VMTarget(
+            name=target.name,
+            qmp_uri="",
+            password=target.password,
+            vnc_port=started_port,
+            backend="wsl",
+        )
+        super().__init__(
+            target,
+            client_factory=client_factory,
+            capture_fps=capture_fps,
+            tablet_device=tablet_device,
+            vnc_client_factory=vnc_client_factory,
+            frame_interval=frame_interval,
+            vnc_host=vnc_host,
+        )
+        self._vnc_server = vnc_server
+        # Replace the QMP injector: input goes over the RFB connection.
+        self.injector = RFBInputInjector(lambda: self._rfb)
+
+    # -- no-QMP overrides ---------------------------------------------------
+
+    async def client(self) -> Any:
+        """WSL has no QMP monitor; the base class gets a harmless stand-in."""
+        return _NoQMPClient()
+
+    async def _watch_stalled_guest(self) -> None:
+        """No-op: WSL distros have no pause state to recover from.
+
+        A distro that stops answering has either been shut down (a state
+        ``run_state`` reports) or is transiently suspended by the kernel --
+        neither is something ``cont``-style resumption can fix, and injecting
+        input into it would be guessing.
+        """
+        return None
+
+    async def run_state(self) -> Dict[str, Any]:
+        """The distro's run state, from ``wsl -l -v``.
+
+        Read the same way the registry enumerates distros, so the answer
+        agrees with what ``vm_list`` showed: "running" when the distro is up,
+        "unknown" when it cannot be determined (never guessed -- a WSL hiccup
+        must not be reported as a stopped distro).
+
+        The enumeration runs in a thread: ``wsl -l -v`` costs a process
+        spawn, and doing it inline would stall every client on the bridge.
+        """
+        try:
+            from vm_harness.hypervisor.wsl.streaming import distro_is_running
+
+            running = await asyncio.to_thread(distro_is_running, self.target.name)
+        except Exception:
+            return {"state": "unknown", "running": None}
+        return {
+            "state": "running" if running else "stopped",
+            "running": running,
+        }
+
+    async def close(self) -> None:
+        """Stop capturing and shut the distro's Xvnc down with the last viewer."""
+        await super().close()
+        self._vnc_server.stop()
+
+
 class FrameSubscriber:
     """One client's view of a :class:`VMStreamSource`.
 
@@ -1792,13 +1942,24 @@ class StreamingBridge:
         return source
 
     def _wanted_capture_source(self, target: VMTarget, capture_source: Optional[str]) -> str:
-        """Resolve a request to one of the two transports that actually exist.
+        """Resolve a request to one of the transports that actually exist.
 
         ``auto`` becomes a concrete answer here rather than at the point of use,
         for two reasons: the "is this what you asked for?" check in
         :meth:`_attach` compares against a transport name and needs one, and a
         source must never come back as something other than what it is.
         """
+        # A WSL distro has exactly one transport: the RFB stream of its managed
+        # virtual display. Any other answer it was asked for is this one --
+        # the request is logged, not silently downgraded.
+        if target.backend == "wsl":
+            if capture_source not in (None, CAPTURE_SOURCE_AUTO, CAPTURE_SOURCE_WSL_VNC):
+                log.info(
+                    "VM %s is a WSL distro; capture source %r is not applicable, "
+                    "using %r",
+                    target.name, capture_source, CAPTURE_SOURCE_WSL_VNC,
+                )
+            return CAPTURE_SOURCE_WSL_VNC
         wanted = normalise_capture_source(capture_source, self.capture_source)
         if wanted == CAPTURE_SOURCE_AUTO:
             return CAPTURE_SOURCE_VNC if target.vnc_port else CAPTURE_SOURCE_SCREENDUMP
@@ -1815,6 +1976,12 @@ class StreamingBridge:
         return wanted
 
     def _build_source(self, target: VMTarget, wanted: str) -> VMStreamSource:
+        if wanted == CAPTURE_SOURCE_WSL_VNC:
+            log.info("streaming WSL distro %s from its Xvnc virtual display", target.name)
+            return WslVncSource(
+                target,
+                vnc_server=WSLVncServer(target.name),
+            )
         if wanted == CAPTURE_SOURCE_VNC:
             log.info("capturing VM %s from RFB at 127.0.0.1:%d", target.name, target.vnc_port)
             return VncCaptureSource(

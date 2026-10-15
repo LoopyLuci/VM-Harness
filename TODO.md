@@ -15,7 +15,6 @@
 - [x] 62/62 existing tests pass; GUI smoke test 34 panels OK
 
 ## Not Started
-- [ ] WSLg display capture for streaming bridge
 - [ ] Performance benchmarking against QEMU backend
 - [ ] USB passthrough via usbipd-win
 - [ ] Snapshot workflow (export/import tarballs)

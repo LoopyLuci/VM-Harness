@@ -391,8 +391,19 @@ class VNCClient:
         if not self.connected:
             raise RuntimeError("serve() called before connect()")
         interval = max(0.005, frame_interval)
+        # The request rectangle must be the framebuffer's real size. A 0x0
+        # request is *not* universally "the whole screen": QEMU answers it with
+        # a full update, but Xvnc (tigervnc) reads it as an empty region and
+        # answers with zero rectangles -- a client that asked for nothing and
+        # then waits forever for a frame that was never going to come. Found
+        # by streaming a WSL Xvnc display; QEMU had masked it all along.
+        width = self.framebuffer.width if self.framebuffer is not None else 0
+        height = self.framebuffer.height if self.framebuffer is not None else 0
         while not self._stop:
-            await self.request_update(incremental=not self._needs_full_refresh)
+            await self.request_update(
+                incremental=not self._needs_full_refresh,
+                x=0, y=0, width=width, height=height,
+            )
             self._needs_full_refresh = False
             # The request must be on the wire *before* the wait, not after it.
             # An RFB server only ever sends an update in answer to a
@@ -535,9 +546,33 @@ class VNCClient:
         """
         self.queue_key(down, keysym)
 
-    async def request_update(self, incremental: bool) -> None:
-        """Queue a FramebufferUpdateRequest."""
-        self.queue(encode_fb_update_request(incremental))
+    async def request_update(
+        self,
+        incremental: bool,
+        x: int = 0,
+        y: int = 0,
+        width: int = 0,
+        height: int = 0,
+    ) -> None:
+        """Queue a FramebufferUpdateRequest for one rectangle.
+
+        The rectangle defaults to 0x0, which is *not* the same as "the whole
+        screen" on every server: see :meth:`serve` for why the caller passes
+        the framebuffer's real dimensions.
+        """
+        self.queue(encode_fb_update_request(incremental, x, y, width, height))
+
+    def request_full_refresh(self) -> None:
+        """Force the next update request to be a full (non-incremental) one.
+
+        Needed on a fresh connection: an incremental request asks for changes
+        since the client's last update, and a server that has not sent this
+        client anything yet (Xvnc is one) legitimately answers with an empty
+        update -- so the first frame never arrives. Marking the next request
+        as full makes the server send the whole framebuffer instead, which is
+        also simply the correct thing to ask for from a client with no state.
+        """
+        self._needs_full_refresh = True
 
     async def set_pixel_format(self, fmt: PixelFormat) -> None:
         """Switch pixel format mid-session.
