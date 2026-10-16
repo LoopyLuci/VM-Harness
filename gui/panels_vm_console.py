@@ -155,6 +155,7 @@ _FPS_WINDOW = 120
 #: Env var the bridge reads its token from, and therefore the first place this
 #: panel looks.
 TOKEN_ENV = "VMHARNESS_BRIDGE_TOKEN"
+TOKEN_CREDENTIAL_NAME = "vmharness-bridge-token"
 
 #: Bridges this panel knows about.  The Python bridge is the reference server;
 #: the Rust sidecar implements the same protocol on 8446.
@@ -1179,7 +1180,7 @@ class VMConsolePanel(QWidget):
         try:
             ws.send(json.dumps({"type": "auth", "key": self._current_token()}))
         except Exception as exc:
-            QTimer.singleShot(0, lambda: self._handle_ws_error(str(exc)))
+            QTimer.singleShot(0, lambda exc=exc: self._handle_ws_error(str(exc)))
             return
         self._refresh_url_label()
         QTimer.singleShot(0, self._handle_connected)

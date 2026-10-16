@@ -15,5 +15,7 @@
 - [x] 62/62 existing tests pass; GUI smoke test 34 panels OK
 
 ## Not Started
+- [x] Local CI/CD pipeline with preflight, static checks, tests, smoke, build, deploy stages
+- [x] Git hooks (pre-push) for automated pipeline execution
 - [ ] Performance benchmarking against QEMU backend (environment-scoped: needs stable baseline VMs)
 - [ ] USB passthrough via usbipd-win (environment-scoped: needs usbipd-win installed)

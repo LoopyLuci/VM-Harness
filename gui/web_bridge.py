@@ -46,7 +46,7 @@ class VmHarnessWebBridge(QObject):
             # The supervisor exposes state() -> dict
             try:
                 return self.supervisor.state()
-            except:
+            except Exception:
                 return {"name": vm_name, "state": "unknown"}
         return {"name": vm_name, "state": "stopped"}
 

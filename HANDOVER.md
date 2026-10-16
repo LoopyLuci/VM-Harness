@@ -75,6 +75,22 @@ Priority order on Windows: QEMU > VMware > VirtualBox > Hyper-V > WSL > KVM
 
 ## What Is Left To Be Done
 
+### CI/CD Pipeline
+- **Local on-device pipeline** (`ci/pipeline.py`, 695 lines): preflight → static → tests → smoke → android → build → deploy
+- **Preflight checks**: Python version, venv, dependencies, git state, disk space, QEMU, JDK
+- **Static checks**: compileall, ruff (E9,F63,F7,F82,B006,B008), bare except, secret detection, big file detection
+- **Tests**: pytest with xdist parallel, flaky rerun, JUnit XML, timeout
+- **Smoke tests**: real hub in throwaway VMH_HOME, health/catalog/MCP over HTTP and stdio, clean shutdown
+- **Android build**: gradlew testDebugUnitTest assembleDebug (when android/ changed and JDK present)
+- **Build**: PyInstaller executable
+- **Deploy**: restart running hub from this checkout
+- **Lock mechanism**: one pipeline at a time (ci/.pipeline.lock)
+- **Change-aware**: git diff detection skips unneeded stages
+- **Reports**: JSON + history.jsonl + logs
+- **CLI**: --full, --fast, --only, --build, --no-deploy, --list
+- **Git hooks**: pre-push hook runs full pipeline on every push
+- **Triggers**: file watcher, scheduler (ci/triggers/)
+
 ### Not Yet Implemented
 1. **Snapshot Support**: Could implement via export/import tarball workflow
 2. **Migration**: Could implement via export to one host + import on another

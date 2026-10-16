@@ -416,7 +416,7 @@ class RFBInputInjector:
             if 0x20 <= code <= 0x7E:
                 return code
             return None
-        return _CONTROL_KEYSYMS.get(name.lower())
+        return RFBInputInjector._CONTROL_KEYSYMS.get(name.lower())
 
     def forget_moves(self) -> None:
         """Drop queued pointer motion (WSL input has no motion queue)."""
