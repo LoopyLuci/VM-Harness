@@ -524,7 +524,19 @@ def stage_android(ctx: dict) -> tuple[bool, str]:
     ok, out = run([str(gradlew), "testDebugUnitTest", "assembleDebug", "--console=plain", "--no-daemon"],
                   cwd=ROOT / "android", timeout=2400, retries=1, env=env)
     if not ok:
-        return False, tail(out)
+        # Parse Gradle error output for the real failure reason
+        error_lines: list[str] = []
+        in_error = False
+        for line in out.splitlines():
+            if "FAILURE:" in line or "What went wrong:" in line:
+                in_error = True
+            if in_error:
+                error_lines.append(line)
+            if "BUILD FAILED" in line:
+                break
+        if error_lines:
+            return False, "Gradle build failed:\n" + "\n".join(error_lines[:15])
+        return False, tail(out, 1500)
     apks = sorted((ROOT / "android").rglob("*-debug.apk"))
     OUT.ok("unit tests passed; " + (f"built {apks[-1].name}" if apks else "built"))
     return True, ""
