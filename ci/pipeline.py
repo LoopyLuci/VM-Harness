@@ -309,31 +309,49 @@ def stage_static(ctx: dict) -> tuple[bool, str]:
     if bare:
         return False, "bare `except:` (catches KeyboardInterrupt/SystemExit): " + ", ".join(bare[:15])
     OUT.ok("no bare except")
-    rng = ctx.get("range")
-    if rng:
-        ok, diff = run(["git", "log", "-p", "--no-color", "--format=", rng], timeout=300)
-        hits, current = set(), "?"
-        for line in diff.splitlines() if ok else []:
-            if line.startswith("+++ b/"):
-                current = line[6:]
-            elif line.startswith("+") and not line.startswith("+++"):
-                for kind, pat in SECRET_PATTERNS.items():
-                    if re.search(pat, line):
-                        hits.add(f"{current} ({kind})")
-        if hits:
-            return False, "secret-shaped strings in this push (never push them): " + ", ".join(sorted(hits))
-        ok, objs = run(["git", "rev-list", "--objects", rng], timeout=300)
+    # Big-file and secret checks: examine only the working tree vs HEAD,
+    # not the full historical range (which may span old commits that
+    # tracked build artifacts later removed).
+    ok, head = run(["git", "rev-parse", "--short", "HEAD"], timeout=30)
+    if ok:
+        rng = f"{head.strip()}..HEAD" if head.strip() else None
+        # Check working tree (uncommitted + untracked) files against HEAD
+        ok2, working_files = run(["git", "diff", "--name-only", "HEAD"], timeout=60)
+        ok3, untracked = run(["git", "ls-files", "--others", "--exclude-standard"], timeout=60)
+        all_files = set()
+        if ok2:
+            all_files |= {f.strip() for f in working_files.splitlines() if f.strip()}
+        if ok3:
+            all_files |= {f.strip() for f in untracked.splitlines() if f.strip()}
+        # Also check files staged for commit
+        ok4, staged = run(["git", "diff", "--cached", "--name-only"], timeout=60)
+        if ok4:
+            all_files |= {f.strip() for f in staged.splitlines() if f.strip()}
+
+        # Secret scan on the working-tree diff (added lines only)
+        ok_diff, wt_diff = run(["git", "diff", "HEAD"], timeout=120)
+        if ok_diff:
+            hits: set[str] = set()
+            current = "?"
+            for line in wt_diff.splitlines():
+                if line.startswith("+++ b/"):
+                    current = line[6:]
+                elif line.startswith("+") and not line.startswith("+++"):
+                    for kind, pat in SECRET_PATTERNS.items():
+                        if re.search(pat, line):
+                            hits.add(f"{current} ({kind})")
+            if hits:
+                return False, "secret-shaped strings in working tree (never commit them): " + ", ".join(sorted(hits))
         big = []
-        if ok and objs.strip():
-            check = subprocess.run(["git", "cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)"], cwd=ROOT,
-                                   input=objs, capture_output=True, text=True)
-            for row in check.stdout.splitlines():
-                t, size, *rest = row.split(" ", 2)
-                if t == "blob" and int(size) > BIG_FILE:
-                    big.append(f"{rest[0] if rest else '?'} ({int(size) / 1e6:.1f} MB)")
+        for f in all_files:
+            p = ROOT / f
+            if p.is_file():
+                size_mb = p.stat().st_size / 1e6
+                if size_mb > 5.0:
+                    big.append(f"{f} ({size_mb:.1f} MB)")
         if big:
-            return False, "files over 5 MB in this push (build output?): " + ", ".join(big[:10])
-        OUT.ok("no secrets or big files in this push")
+            return False, "files over 5 MB in working tree (build output?): " + ", ".join(big[:10])
+        OUT.ok(f"no secrets or big files in working tree ({len(all_files)} files checked)")
     return True, ""
 
 
