@@ -173,7 +173,7 @@ class TestRegistryDerivesThePort:
         (tmp_path / "omarchy.json").write_text(
             '{"name": "omarchy", "management_port": 4444}', encoding="utf-8"
         )
-        target = sb.VMRegistry(vms_dir=tmp_path).list_targets()[0]
+        target = sb.VMRegistry(vms_dir=tmp_path, include_wsl=False).list_targets()[0]
         assert target.vnc_port == 6000
 
     def test_two_vms_get_different_vnc_ports(self, tmp_path):
@@ -181,25 +181,25 @@ class TestRegistryDerivesThePort:
             (tmp_path / f"vm{port}.json").write_text(
                 '{"management_port": %d}' % port, encoding="utf-8"
             )
-        ports = {t.vnc_port for t in sb.VMRegistry(vms_dir=tmp_path).list_targets()}
+        ports = {t.vnc_port for t in sb.VMRegistry(vms_dir=tmp_path, include_wsl=False).list_targets()}
         assert len(ports) == 2, f"two VMs shared a VNC port: {ports}"
 
     def test_an_explicit_vnc_port_wins(self, tmp_path):
         (tmp_path / "omarchy.json").write_text(
             '{"management_port": 4444, "vnc_port": 6050}', encoding="utf-8"
         )
-        assert sb.VMRegistry(vms_dir=tmp_path).list_targets()[0].vnc_port == 6050
+        assert sb.VMRegistry(vms_dir=tmp_path, include_wsl=False).list_targets()[0].vnc_port == 6050
 
     def test_an_explicit_vnc_spec_is_read_like_qemu_reads_it(self, tmp_path):
         (tmp_path / "omarchy.json").write_text(
             '{"management_port": 4444, "vnc_port": "127.0.0.1:150"}', encoding="utf-8"
         )
-        assert sb.VMRegistry(vms_dir=tmp_path).list_targets()[0].vnc_port == 6050
+        assert sb.VMRegistry(vms_dir=tmp_path, include_wsl=False).list_targets()[0].vnc_port == 6050
 
     def test_a_vm_whose_qmp_port_is_outside_the_window_has_no_vnc_port(self, tmp_path):
         """Still a streamable VM -- by screendump. Not an error, not excluded."""
         (tmp_path / "far.json").write_text('{"management_port": 9000}', encoding="utf-8")
-        target = sb.VMRegistry(vms_dir=tmp_path).list_targets()[0]
+        target = sb.VMRegistry(vms_dir=tmp_path, include_wsl=False).list_targets()[0]
         assert target.vnc_port == 0
         assert target.name == "far"
 
@@ -207,7 +207,7 @@ class TestRegistryDerivesThePort:
         (tmp_path / "sock.json").write_text(
             '{"management_port": 4444, "qmp_socket": "/tmp/qmp.sock"}', encoding="utf-8"
         )
-        assert sb.VMRegistry(vms_dir=tmp_path).list_targets()[0].vnc_port == 0
+        assert sb.VMRegistry(vms_dir=tmp_path, include_wsl=False).list_targets()[0].vnc_port == 0
 
 
 class TestQemuArgv:

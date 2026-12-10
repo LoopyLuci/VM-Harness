@@ -866,7 +866,7 @@ def test_registry_enumerates_real_vm_configs(tmp_path: Path):
     (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
     (tmp_path / "notes.txt").write_text("ignored", encoding="utf-8")
 
-    registry = sb.VMRegistry(vms_dir=tmp_path)
+    registry = sb.VMRegistry(vms_dir=tmp_path, include_wsl=False)
 
     assert registry.list_vms() == ["alpha", "beta"]
     alpha = registry.get("alpha")
@@ -903,7 +903,7 @@ def test_registry_name_lookup_is_not_a_path_traversal_vector(tmp_path: Path):
 
 
 def test_registry_on_a_missing_directory_is_empty(tmp_path: Path):
-    assert sb.VMRegistry(vms_dir=tmp_path / "nope").list_vms() == []
+    assert sb.VMRegistry(vms_dir=tmp_path / "nope", include_wsl=False).list_vms() == []
 
 
 def test_container_names_that_could_smuggle_arguments_are_rejected():

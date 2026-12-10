@@ -432,10 +432,12 @@ class VMRegistry:
     """
 
     def __init__(self, vms_dir: Optional[os.PathLike[str] | str] = None,
-                 env: Optional[Dict[str, str]] = None) -> None:
+                 env: Optional[Dict[str, str]] = None,
+                 include_wsl: bool = True) -> None:
         env = os.environ if env is None else env
         configured = vms_dir or env.get(VMS_DIR_ENV)
         self._vms_dir = Path(configured) if configured else DEFAULT_VMS_DIR
+        self._include_wsl = include_wsl
 
     @property
     def vms_dir(self) -> Path:
@@ -453,15 +455,14 @@ class VMRegistry:
         """Every VM in the registry that has a reachable QMP endpoint,
         plus every running WSL distro (whose stream comes up on demand).
         """
-        targets: List[VMTarget] = []
-        if not self._vms_dir.is_dir():
-            targets = []
-        else:
+        targets = []
+        if self._vms_dir.is_dir():
             for config_file in sorted(self._vms_dir.glob("*.json")):
                 target = self._target_for(config_file)
                 if target is not None:
                     targets.append(target)
-        targets.extend(self._wsl_targets())
+        if self._include_wsl:
+            targets.extend(self._wsl_targets())
         return targets
 
     def _wsl_targets(self) -> List[VMTarget]:
