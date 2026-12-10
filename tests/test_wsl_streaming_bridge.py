@@ -127,4 +127,9 @@ async def main():
     print(json.dumps(results, indent=2))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
+else:
+    # pytest collection: never execute main() at import time (the skipif
+    # marker only guards test functions, not module-level side effects).
+    pass
