@@ -53,6 +53,34 @@ def test_the_disk_boots_first_unless_installing(tmp_path, monkeypatch):
     assert "-boot" not in args, "UEFI ignores -boot; bootindex decides"
 
 
+def test_direct_kernel_boot_shifts_bootindex_past_the_kernel(tmp_path, monkeypatch):
+    """A direct kernel boot (-kernel/-initrd via extra_args) reserves bootindex 0, so the disk/ISO must not use it.
+
+    Found when Omarchy's configured installer-boot (``-kernel``/``-initrd``) made QEMU refuse to start with
+    'The bootindex 0 has already been used', even though the same disk boots on its own."""
+    b = _backend(tmp_path, monkeypatch)
+    iso = tmp_path / "install.iso"
+    iso.write_bytes(b"")
+    disk = str(tmp_path / "d.qcow2")
+
+    args = b._build_qemu_args({"name": "vm", "disk_path": disk, "management_port": 4444,
+                               "extra_args": ["-kernel", "vmlinuz", "-initrd", "initramfs.img"]})
+    devices = _pairs(args, "-device")
+    assert "virtio-blk-pci,drive=disk0,bootindex=1" in devices
+
+    args = b._build_qemu_args({"name": "vm", "disk_path": disk, "iso_path": str(iso), "management_port": 4444,
+                               "extra_args": ["-kernel=vmlinuz"]})
+    devices = _pairs(args, "-device")
+    assert "virtio-blk-pci,drive=disk0,bootindex=1" in devices
+    assert "ide-cd,drive=cd0,bootindex=2" in devices
+
+    args = b._build_qemu_args({"name": "vm", "disk_path": disk, "iso_path": str(iso), "boot_order": ["cdrom", "hd"],
+                               "management_port": 4444, "extra_args": ["-kernel", "vmlinuz"]})
+    devices = _pairs(args, "-device")
+    assert "ide-cd,drive=cd0,bootindex=1" in devices
+    assert "virtio-blk-pci,drive=disk0,bootindex=2" in devices
+
+
 def test_usage_is_measured_on_the_host():
     """A running VM's CPU and memory come from its QEMU process (QMP has no usage query)."""
     import subprocess

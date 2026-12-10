@@ -277,8 +277,19 @@ def _add_host_ops(cat: Catalog, engine: Engine) -> None:
         }
         return payload
 
+    async def _guest_qmp(name: str) -> Any:
+        """The hub's live QMP connection for a VM.
+
+        QEMU's QMP socket serves a single client at a time and the hub already
+        holds that connection for the VM, so guest input reuses it rather than
+        opening a second one -- which the server refuses (WinError 1225 / connection
+        refused). Same approach as the ``qemu.qmp`` bypass op.
+        """
+        backend = await engine.hypervisor("qemu")
+        return await backend._require_qmp_client(name)
+
     @cat.op("guest.type", group="guest", mutating=True)
-    async def guest_type(qmp_uri: str, text: str, key_delay_sec: float = 0.05,
+    async def guest_type(name: str, text: str, key_delay_sec: float = 0.05,
                          submit: bool = False) -> dict:
         """Type text into a running guest's console
 
@@ -292,55 +303,37 @@ def _add_host_ops(cat: Catalog, engine: Engine) -> None:
         Return afterwards. Verify with guest.screendump: there is no way to
         read what the guest drew, so assume nothing landed until you look."""
         from vm_harness.guest_input import GuestKeyboard
-        from vm_harness.qmp_client import QMPClient
 
-        client = QMPClient(qmp_uri)
-        await client.connect()
-        try:
-            keyboard = GuestKeyboard(client, key_delay_sec=key_delay_sec)
-            await keyboard.type_text(text)
-            if submit:
-                await keyboard.press("ret")
-            return {"typed": len(text), "submitted": bool(submit)}
-        finally:
-            await client.disconnect()
+        keyboard = GuestKeyboard(await _guest_qmp(name), key_delay_sec=key_delay_sec)
+        await keyboard.type_text(text)
+        if submit:
+            await keyboard.press("ret")
+        return {"typed": len(text), "submitted": bool(submit)}
 
     @cat.op("guest.press", group="guest", mutating=True)
-    async def guest_press(qmp_uri: str, key: str, times: int = 1,
+    async def guest_press(name: str, key: str, times: int = 1,
                           key_delay_sec: float = 0.05) -> dict:
         """Press a named key in a guest: ret, tab, esc, backspace, up, home
 
         For clearing a field that already has text in it, or answering a
         prompt the guest is stuck on."""
         from vm_harness.guest_input import GuestKeyboard
-        from vm_harness.qmp_client import QMPClient
 
-        client = QMPClient(qmp_uri)
-        await client.connect()
-        try:
-            keyboard = GuestKeyboard(client, key_delay_sec=key_delay_sec)
-            await keyboard.press(key, times=times)
-            return {"key": key, "times": times}
-        finally:
-            await client.disconnect()
+        keyboard = GuestKeyboard(await _guest_qmp(name), key_delay_sec=key_delay_sec)
+        await keyboard.press(key, times=times)
+        return {"key": key, "times": times}
 
     @cat.op("guest.screendump", group="guest")
-    async def guest_screendump(qmp_uri: str, path: str) -> dict:
+    async def guest_screendump(name: str, path: str) -> dict:
         """Photograph what the guest is drawing right now
 
         The only way to see a guest that draws to a TTY: a graphical console
         has no serial equivalent, and an installer's progress text never
         reaches the log. Writes a PPM; convert with Pillow to view it."""
         from vm_harness.guest_input import screendump
-        from vm_harness.qmp_client import QMPClient
 
-        client = QMPClient(qmp_uri)
-        await client.connect()
-        try:
-            written = await screendump(client, path)
-            return {"path": str(written), "bytes": written.stat().st_size}
-        finally:
-            await client.disconnect()
+        written = await screendump(await _guest_qmp(name), path)
+        return {"path": str(written), "bytes": written.stat().st_size}
 
     @cat.op("cloudinit.backends", group="cloudinit")
     async def seed_backends() -> dict:

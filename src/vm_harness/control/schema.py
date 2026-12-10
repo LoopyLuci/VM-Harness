@@ -132,6 +132,18 @@ def coerce(value: Any, tp: Any) -> Any:
             if unknown:
                 raise ValueError(f"unknown field(s) for {tp.__name__}: {', '.join(sorted(unknown))}")
             return tp(**{k: coerce(v, hints.get(k)) for k, v in value.items()})
+        try:
+            from pydantic import BaseModel as _PydanticModel
+        except Exception:  # noqa: BLE001
+            _PydanticModel = None
+        if (
+            _PydanticModel is not None
+            and isinstance(tp, type)
+            and issubclass(tp, _PydanticModel)
+            and isinstance(value, dict)
+        ):
+            hints = _hints(tp)
+            return tp(**{k: coerce(v, hints.get(k)) for k, v in value.items()})
         if issubclass(tp, bool) and isinstance(value, str):
             return value.strip().lower() in ("1", "true", "yes", "on")
         if issubclass(tp, int) and not isinstance(value, bool) and isinstance(value, (str, float)):

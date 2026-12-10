@@ -512,8 +512,11 @@ class HypervisorBackend(ABC):
         """
         return None
 
-    async def update_config(self, name: str, config: VMConfig) -> None:
-        """Update a VM's configuration (hot-pluggable fields only where supported).
+    async def update_config(self, name: str, config: dict[str, Any]) -> None:
+        """Apply a partial configuration change to a VM (backend-specific).
+
+        Only the fields present in ``config`` are changed; the rest keep their
+        current values.
 
         Raises:
             VMNotFoundError: If the VM does not exist.

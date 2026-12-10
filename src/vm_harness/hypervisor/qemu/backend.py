@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -67,6 +68,17 @@ DEFAULT_SPICE_PORT_BASE = 5930
 DEFAULT_VNC_PORT_BASE = 5900
 DEFAULT_VMS_DIR = str(Path.home() / ".qemu-mcp" / "vms")
 
+#: Keys kept in a VM's JSON config that are not :class:`VMConfig` fields but are
+#: still legitimate to set through :meth:`update_config` (metadata, extra kernel args).
+_VM_CONFIG_EXTRA_KEYS = {"created_at", "kernel_cmdline_extra"}
+
+#: How many empty PCIe root ports a q35 VM is launched with, so devices can be
+#: hot-plugged onto them (the root complex itself is not hotpluggable). Each port
+#: takes one device; the id prefix is what :meth:`QEMUBackend._free_hotplug_bus`
+#: looks for in ``query-pci``.
+HOTPLUG_SLOTS = 4
+HOTPLUG_BUS_PREFIX = "rpc"
+
 #: QEMU ``id=`` of the USB tablet, the device remote pointer events are addressed to
 #: (``QMP input-send-event`` with ``device: "tablet0"``). Must stay stable: the streaming
 #: bridge pins it via ``VMHARNESS_BRIDGE_TABLET_DEVICE``.
@@ -108,6 +120,151 @@ def _extra_args_declare_vnc(extra_args: list[Any]) -> bool:
         if text == "-vnc":
             return True
     return False
+
+
+def _extra_args_declare_direct_boot(extra_args: list[Any]) -> bool:
+    """True when the user boots a kernel image directly through ``extra_args``.
+
+    QEMU's direct kernel boot (``-kernel``/``-initrd``) registers the kernel as
+    the first boot device and reserves ``bootindex`` 0 for it. Any other device
+    that explicitly claims bootindex 0 is then rejected at startup with
+    ``The bootindex 0 has already been used``, so the generated disk/ISO indices
+    have to start past the kernel's slot. Both ``-kernel`` and ``-kernel=`` are
+    recognised for the same reason as :func:`_extra_args_declare_device`.
+    """
+    for arg in extra_args:
+        text = str(arg)
+        if text.startswith(("-kernel=", "-kernel", "-initrd=", "-initrd")):
+            return True
+    return False
+
+
+#: One data row of HMP ``info snapshots``: id, tag, size, unit, timestamp.
+_INFO_SNAPSHOT_RE = re.compile(
+    r"^\s*(\d+)\s+(\S+)\s+(\d+)\s+([KMGT]?B)\s+"
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b"
+)
+_SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+
+
+def _parse_info_snapshots(text: str) -> list[tuple[str, int, str]]:
+    """Parse the data rows of HMP ``info snapshots`` into ``(tag, size_bytes, date)``.
+
+    The listing contains both fully loadable snapshots and disk-only "partial"
+    ones under separate headers; only the rows matter here, so headers and the
+    ``None`` placeholder are simply skipped.
+    """
+    rows: list[tuple[str, int, str]] = []
+    for line in (text or "").splitlines():
+        match = _INFO_SNAPSHOT_RE.match(line)
+        if not match:
+            continue
+        _id, tag, size, unit, date = match.groups()
+        rows.append((tag, int(size) * _SIZE_UNITS.get(unit, 1), date))
+    return rows
+
+
+#: A NIC line of HMP ``info network``, e.g.
+#: ``virtio-net-pci.0: index=0,type=nic,model=virtio-net-pci,macaddr=52:54:00:12:34:56``.
+_NET_NIC_RE = re.compile(r"^\s*(\S+):\s*index=\d+,\s*type=nic\b.*?macaddr=([0-9a-fA-F:]+)")
+#: The indented netdev line that follows a NIC line, e.g. ``\ net0: index=0,type=user,...``.
+_NET_CHILD_RE = re.compile(r"^\s*\\\s*(\S+):\s*index=\d+,\s*type=")
+
+
+def _parse_info_network(text: str) -> list[dict[str, str]]:
+    """Parse HMP ``info network`` into ``{device, mac, netdev}`` entries.
+
+    Each NIC line is followed by an indented netdev line introduced by a ``\\``;
+    the MAC is on the NIC line and the netdev id only on the child line. A NIC
+    created at boot (a ``-netdev`` option) still gets a child line, so ``netdev``
+    is empty only when the guest has no netdev attached.
+    """
+    nics: list[dict[str, str]] = []
+    for line in (text or "").splitlines():
+        nic = _NET_NIC_RE.match(line)
+        if nic:
+            nics.append({"device": nic.group(1), "mac": nic.group(2).lower(), "netdev": ""})
+            continue
+        child = _NET_CHILD_RE.match(line)
+        if child and nics and not nics[-1]["netdev"]:
+            nics[-1]["netdev"] = child.group(1)
+    return nics
+
+
+#: A ``dev:`` line of HMP ``info qtree``, e.g. ``dev: virtio-net-pci, id "nic1"``.
+_QDEV_RE = re.compile(r'^dev: \S+,\s*id "([^"]*)"')
+
+
+def _parse_qtree(text: str) -> dict[str, list[str]]:
+    """Parse HMP ``info qtree`` into a ``{bus_name: [child_device_id, ...]}`` map.
+
+    ``info qtree`` is the only view that lists hot-plugged devices (``query-pci``
+    omits them), so it drives both free-slot selection and the unplug check. The
+    tree is indentation based: a ``dev:`` line belongs to the nearest enclosing
+    ``bus:`` line above it, so indentation is tracked to tell a bus's own children
+    from those of a sibling that merely follows it in the listing.
+    """
+    buses: dict[str, list[str]] = {}
+    open_buses: list[tuple[int, str]] = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if stripped.startswith("bus: "):
+            name = stripped[len("bus: "):].split(",")[0].strip()
+            while open_buses and open_buses[-1][0] >= indent:
+                open_buses.pop()
+            open_buses.append((indent, name))
+            buses.setdefault(name, [])
+        elif stripped.startswith("dev: "):
+            owner = next((nm for lv, nm in reversed(open_buses) if lv < indent), None)
+            if owner is not None:
+                match = _QDEV_RE.match(stripped)
+                buses[owner].append(match.group(1) if match else "")
+    return buses
+
+
+async def _monitor_command(client: Any, command: str, *, check_errors: bool = False) -> str:
+    """Run an HMP command through ``human-monitor-command`` and return its text.
+
+    ``human-monitor-command`` reports most failures as an ``Error: ...`` string in
+    the reply rather than as a QMP error, so with ``check_errors`` the text is
+    inspected and returned only when it is an error (empty string on success) --
+    callers then decide whether that error is fatal. A genuine QMP error is
+    converted to its text too, so callers never see an exception from a failed
+    monitor command.
+    """
+    try:
+        result = await client.send("human-monitor-command", {"command-line": command})
+    except RuntimeError as exc:
+        text = str(exc)
+    else:
+        text = result.get("return", "") if isinstance(result, dict) else str(result)
+    if check_errors:
+        stripped = text.strip()
+        return stripped if stripped.lower().startswith("error") else ""
+    return text
+
+
+def _usb_id(value: str) -> int:
+    """A USB vendor/product id as the integer QMP expects.
+
+    Callers pass the conventional hexadecimal id, written with or without a
+    ``0x`` prefix (``046d``, ``0x046d``); QMP's ``usb-host`` takes the same value
+    as a plain integer, so both spellings resolve to the same number.
+    """
+    text = str(value).strip().lower()
+    return int(text.removeprefix("0x"), 16)
+
+
+def _usb_device_id(vendor_id: str, product_id: str) -> str:
+    """The deterministic QEMU ``id`` given to a host USB device the harness attaches.
+
+    It is derived from the vendor/product pair so :meth:`detach_usb` can find the
+    device again without a USB enumeration query -- QMP has no ``query-usb``.
+    """
+    return f"usb-{_usb_id(vendor_id):x}-{_usb_id(product_id):x}"
 
 
 def input_device_args(config: dict[str, Any]) -> list[str]:
@@ -662,6 +819,31 @@ class QEMUBackend(HypervisorBackend):
             return None
         return await self._load_vm_config(name)
 
+    async def update_config(self, name: str, config: dict[str, Any]) -> None:
+        """Merge a partial configuration change into a stopped VM's stored config.
+
+        QEMU cannot reconfigure a running machine (most of a VM's config is baked
+        into its command line at launch), so the VM must be stopped first. The new
+        fields are validated against :class:`VMConfig` -- unknown names are
+        rejected rather than silently persisted -- and ``name`` is the lookup key
+        so it can never be changed.
+        """
+        if not isinstance(config, dict):
+            raise OperationNotSupportedError("config must be an object of fields to change")
+        if name in self._processes:
+            raise VMAlreadyRunningError("Stop the VM before changing its configuration")
+        current = dict(await self._load_vm_config(name))
+        known = set(VMConfig.__dataclass_fields__)
+        unknown = set(config) - known - _VM_CONFIG_EXTRA_KEYS
+        if unknown:
+            raise OperationNotSupportedError(
+                f"Unknown configuration field(s): {', '.join(sorted(unknown))}"
+            )
+        merged = {**current, **config}
+        merged["name"] = name
+        VMConfig(**{k: v for k, v in merged.items() if k in known})
+        await self._save_vm_config(name, merged)
+
     # ── Metrics ──────────────────────────────────────────────────────────────
 
     async def get_metrics(self, name: str) -> VMMetrics:
@@ -737,9 +919,26 @@ class QEMUBackend(HypervisorBackend):
         return display
 
     async def set_display_password(self, name: str, password: str) -> None:
-        """Set the SPICE/VNC display password."""
+        """Set the SPICE/VNC display password.
+
+        The QMP command is ``set_password`` (protocol-aware), not the HMP-only
+        ``spice_set_passwd``. QEMU only accepts it when the display was started
+        with authentication enabled, so a VM launched without a display password
+        cannot gain one at runtime -- that is reported as an unsupported
+        operation rather than an opaque QMP error.
+        """
         client = await self._require_qmp_client(name)
-        await client.send("spice_set_passwd", {"password": password})
+        config = await self._load_vm_config(name)
+        protocol = "vnc" if config.get("display_type", "spice") == "vnc" else "spice"
+        try:
+            await client.send("set_password", {"protocol": protocol, "password": password})
+        except RuntimeError as exc:
+            if "authentication is disabled" in str(exc).lower():
+                raise OperationNotSupportedError(
+                    f"{protocol.upper()} authentication is disabled for VM '{name}'; "
+                    "start it with a display password configured to change the password."
+                ) from exc
+            raise
 
     async def screenshot(self, name: str) -> bytes:
         """Capture a screenshot from the VM display."""
@@ -863,44 +1062,87 @@ class QEMUBackend(HypervisorBackend):
 
     # ── Snapshots ────────────────────────────────────────────────────────────
 
-    async def list_snapshots(self, name: str) -> list[VMSnapshot]:
-        """List all snapshots for a QEMU VM."""
-        client = await self._require_qmp_client(name)
-        result = await client.send("query-named-block-nodes")
-        nodes = result.get("return", [])
+    async def _find_disk_device(self, name: str) -> str:
+        """Discover the QMP block device id of a VM's system disk via ``query-block``.
 
+        The system disk is the non-removable, non-firmware block device that has
+        media inserted. The generated command line calls it ``disk0`` (its
+        ``-drive id=``), but an imported VM may name it differently, so the device
+        is matched against the configured ``disk_path`` -- directly, or as the
+        backing file of a snapshot overlay -- and, failing that, the first plain
+        data disk is used.
+        """
+        client = await self._require_qmp_client(name)
+        result = await client.send("query-block")
+        config = await self._load_vm_config(name)
+        disk_path = os.path.normcase(config.get("disk_path", ""))
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        for dev in result.get("return", []):
+            device = dev.get("device", "")
+            if dev.get("removable") or device.startswith("pflash"):
+                continue
+            inserted = dev.get("inserted") or {}
+            if inserted:
+                candidates.append((device, inserted))
+        for device, inserted in candidates:
+            files = (inserted.get("file", ""), inserted.get("backing_file", ""))
+            if any(os.path.normcase(f) == disk_path for f in files if f):
+                return device
+        if candidates:
+            return candidates[0][0]
+        raise OperationNotSupportedError(
+            f"Could not determine the system disk device for VM '{name}'"
+        )
+
+    async def list_snapshots(self, name: str) -> list[VMSnapshot]:
+        """List the internal qcow2 snapshots recorded on a VM's disks.
+
+        ``info snapshots`` is the only QMP surface that lists internal snapshots
+        (there is no query command for them), and it reports both fully loadable
+        snapshots and disk-only "partial" ones -- the latter being what a host
+        without dirty-memory-tracking support can produce.
+        """
+        client = await self._require_qmp_client(name)
+        result = await client.send("human-monitor-command", {"command-line": "info snapshots"})
+        text = result.get("return", "") or ""
         snapshots = []
-        for node in nodes:
-            if node.get("drv"):
-                snapshot_name = node.get("node-name", "")
-                if snapshot_name:
-                    snapshots.append(VMSnapshot(
-                        name=snapshot_name,
-                        created_at="",
-                        is_current=False,
-                    ))
+        for tag, size_bytes, date in _parse_info_snapshots(text):
+            snapshots.append(VMSnapshot(
+                name=tag,
+                description="",
+                created_at=date,
+                is_current=False,
+                size_bytes=size_bytes,
+                state_at_snapshot=VMState.RUNNING,
+            ))
         return snapshots
 
     async def create_snapshot(self, name: str, snapshot_name: str,
                               description: str = "",
                               include_memory: bool = False) -> VMSnapshot:
-        """Create a snapshot of a QEMU VM."""
+        """Create an internal qcow2 snapshot.
+
+        Without memory this is a disk-only snapshot via
+        ``blockdev-snapshot-internal-sync``, which works on every accelerator.
+        With memory it needs QEMU's ``savevm``, which additionally requires dirty
+        memory tracking; where the accelerator cannot provide that (WHPX on
+        Windows, for instance) the request fails with a clear message rather than
+        silently producing a disk-only snapshot.
+        """
         client = await self._require_qmp_client(name)
-
+        device = await self._find_disk_device(name)
         if include_memory:
-            # Full system snapshot (savevm)
-            await client.send("human-monitor-command", {
-                "command-line": f"savevm {snapshot_name}"
-            })
+            error = await _monitor_command(client, f"savevm {snapshot_name}", check_errors=True)
+            if error:
+                raise OperationNotSupportedError(
+                    f"This host cannot create memory snapshots: {error}. "
+                    "Retry with include_memory=false for a disk-only snapshot."
+                )
         else:
-            # Blockdev snapshot
-            await client.send("blockdev-snapshot-sync", {
-                "node-name": "drive-virtio-disk0",
-                "snapshot-node-name": snapshot_name,
-                "snapshot-file": f"/tmp/{snapshot_name}.qcow2",
-                "format": "qcow2",
+            await client.send("blockdev-snapshot-internal-sync", {
+                "device": device,
+                "name": snapshot_name,
             })
-
         return VMSnapshot(
             name=snapshot_name,
             description=description,
@@ -909,52 +1151,144 @@ class QEMUBackend(HypervisorBackend):
         )
 
     async def restore_snapshot(self, name: str, snapshot_name: str) -> None:
-        """Restore a QEMU VM to a previous snapshot."""
+        """Restore a VM from an internal snapshot.
+
+        ``loadvm`` also restores device state, so it refuses to run while a
+        writable, unsnapshottable device such as the EFI variable store
+        (``pflash1``) is attached -- and a disk-only snapshot carries no device
+        state to restore in the first place. Both cases surface here as a clear
+        :class:`OperationNotSupportedError` instead of an opaque failure.
+        """
         client = await self._require_qmp_client(name)
-        await client.send("human-monitor-command", {
-            "command-line": f"loadvm {snapshot_name}"
-        })
+        error = await _monitor_command(client, f"loadvm {snapshot_name}", check_errors=True)
+        if error:
+            raise OperationNotSupportedError(
+                f"Cannot restore snapshot '{snapshot_name}': {error}"
+            )
 
     async def delete_snapshot(self, name: str, snapshot_name: str) -> None:
-        """Delete a QEMU snapshot."""
+        """Delete an internal snapshot from a VM's system disk."""
         client = await self._require_qmp_client(name)
-        await client.send("human-monitor-command", {
-            "command-line": f"delvm {snapshot_name}"
+        device = await self._find_disk_device(name)
+        await client.send("blockdev-snapshot-delete-internal-sync", {
+            "device": device,
+            "name": snapshot_name,
         })
 
     # ── Disk Operations ─────────────────────────────────────────────────────
 
     async def resize_disk(self, name: str, new_size_gb: int) -> None:
-        """Resize a QEMU VM's disk image."""
+        """Resize a QEMU VM's disk: live over QMP while running, on the file when stopped."""
         config = await self._load_vm_config(name)
         disk_path = config.get("disk_path", "")
         if not disk_path:
             raise VMNotFoundError(f"No disk path for VM '{name}'")
 
         if name in self._processes:
-            raise VMAlreadyRunningError("Cannot resize disk while VM is running")
-
-        if self._qemu_img:
+            # A running VM resizes the block device in place; the guest still has
+            # to grow its partition/filesystem to actually use the extra space.
+            client = await self._require_qmp_client(name)
+            device = await self._find_disk_device(name)
+            await client.send("block_resize", {"device": device, "size": int(new_size_gb) * 1024 ** 3})
+        elif self._qemu_img:
             await _proc.run(
                 [self._qemu_img, "resize", disk_path, f"{new_size_gb}G"],
                 check=True, capture_output=True, text=True
             )
         else:
-            # Use QMP block_resize if VM is stopped but QMP is available
             raise OperationNotSupportedError("qemu-img not available for disk resize")
+
+        config["disk_size_gb"] = new_size_gb
+        await self._save_vm_config(name, config)
+
+    async def add_disk(self, name: str, size_gb: int, disk_format: str = "qcow2") -> str:
+        """Add a disk to a VM: a new image, hot-plugged when the VM is running.
+
+        On a running VM the image is attached over QMP (``blockdev-add`` then
+        ``device_add`` onto a free root port); otherwise it is recorded in the
+        config and attached on the next start.
+
+        Returns:
+            The path of the created disk image.
+        """
+        config = await self._load_vm_config(name)
+        existing = config.get("additional_disks", [])
+        index = len(existing) + 1
+        disk_path = str(self._vms_dir / name / f"{name}-disk{index}.{disk_format}")
+        await self._create_disk(disk_path, size_gb, disk_format)
+
+        # Persist first so the disk survives a restart, then attach it to a running
+        # VM over QMP.
+        config["additional_disks"] = [*existing, {
+            "path": disk_path, "format": disk_format, "size_gb": size_gb}]
+        await self._save_vm_config(name, config)
+
+        if name in self._processes:
+            await self._hotplug_disk(name, disk_path, disk_format, index)
+        return disk_path
+
+    async def _hotplug_disk(self, name: str, disk_path: str, disk_format: str, index: int) -> None:
+        """Attach a qcow2 image to a running VM (blockdev-add + device_add)."""
+        client = await self._require_qmp_client(name)
+        node = f"disk{index}"
+        bus = await self._free_hotplug_bus(name)
+        await client.send("blockdev-add", {
+            "driver": disk_format,
+            "node-name": node,
+            "file": {"driver": "file", "filename": disk_path},
+        })
+        try:
+            await client.send("device_add", {
+                "driver": "virtio-blk-pci",
+                "drive": node,
+                "id": f"diskdev{index}",
+                "bus": bus,
+            })
+        except RuntimeError:
+            await client.send("blockdev-del", {"node-name": node})
+            raise
+
+    async def _find_cdrom_device(self, name: str) -> str:
+        """Discover the virtual CD-ROM device name for a running VM.
+
+        The CD-ROM is created as ``ide-cd`` (or ``ide2-cd0`` on a q35 machine) and
+        QEMU numbers the bus, so a hardcoded ``ide0-cd0`` is wrong for most VMs.
+        ``query-block`` lists every removable device; the CD-ROM is the one with
+        no media currently inserted (``inserted`` is absent).
+        """
+        client = await self._require_qmp_client(name)
+        result = await client.send("query-block")
+        for dev in result.get("return", []):
+            if dev.get("removable") and not dev.get("inserted"):
+                device = dev.get("device", "")
+                if device and device.endswith("-cd0"):
+                    return device
+        # Fall back to the first removable device, whatever its name is
+        for dev in result.get("return", []):
+            if dev.get("removable"):
+                device = dev.get("device", "")
+                if device:
+                    return device
+        raise OperationNotSupportedError(
+            f"No removable CD-ROM device found for VM '{name}'"
+        )
 
     async def eject_cdrom(self, name: str) -> None:
         """Eject the virtual CD-ROM media."""
         client = await self._require_qmp_client(name)
-        await client.send("eject", {"device": "ide0-cd0"})
+        device = await self._find_cdrom_device(name)
+        await client.send("eject", {"device": device})
 
     async def insert_cdrom(self, name: str, iso_path: str) -> None:
         """Insert an ISO into the virtual CD-ROM drive."""
         client = await self._require_qmp_client(name)
-        await client.send("change", {
-            "device": "ide0-cd0",
-            "target": iso_path,
-            "arg": "raw"
+        device = await self._find_cdrom_device(name)
+        # QEMU removed the old ``change`` command; ``blockdev-change-medium`` is
+        # its replacement for swapping the media of a removable drive.
+        await client.send("blockdev-change-medium", {
+            "device": device,
+            "filename": iso_path,
+            "format": "raw",
         })
 
     # ── Networking ───────────────────────────────────────────────────────────
@@ -974,6 +1308,146 @@ class QEMUBackend(HypervisorBackend):
         )
         interfaces.append(net)
         return interfaces
+
+    async def add_network_interface(self, name: str, network: VMNetwork) -> None:
+        """Hot-plug a network interface onto a free PCIe root port."""
+        client = await self._require_qmp_client(name)
+        existing = await self._netdev_ids(name)
+        index = 1
+        while f"net{index}" in existing:
+            index += 1
+        netdev_id, nic_id = f"net{index}", f"nic{index}"
+        bus = await self._free_hotplug_bus(name)
+
+        await client.send("netdev_add", {"type": "user", "id": netdev_id})
+        try:
+            device: dict[str, Any] = {
+                "driver": "virtio-net-pci", "netdev": netdev_id, "id": nic_id, "bus": bus,
+            }
+            if network.mac_address:
+                device["mac"] = network.mac_address
+            await client.send("device_add", device)
+        except RuntimeError:
+            await client.send("netdev_del", {"id": netdev_id})
+            raise
+
+    async def remove_network_interface(self, name: str, mac: str) -> None:
+        """Remove a hot-plugged interface by MAC address (device_del + netdev_del)."""
+        client = await self._require_qmp_client(name)
+        nic_id, netdev_id = await self._nic_for_mac(name, mac)
+        if not netdev_id:
+            raise OperationNotSupportedError(
+                f"Interface '{mac}' was created at boot and cannot be removed while the "
+                "VM is running; stop the VM and remove it from the configuration instead"
+            )
+        await client.send("device_del", {"id": nic_id})
+        if not await self._wait_for_device_gone(name, nic_id):
+            raise OperationNotSupportedError(
+                f"The guest did not release interface '{mac}'. Hot-unplug is completed by the "
+                "guest OS (ACPI/PCIe hotplug, e.g. acpid or the pciehp driver), so it needs a "
+                "running guest that supports it; the adapter is left attached."
+            )
+        await client.send("netdev_del", {"id": netdev_id})
+
+    async def connect_network(self, name: str, mac: str, connected: bool = True) -> None:
+        """Connect or disconnect an interface by MAC address (QMP ``set_link``)."""
+        client = await self._require_qmp_client(name)
+        nic_id, _ = await self._nic_for_mac(name, mac)
+        await client.send("set_link", {"name": nic_id, "up": connected})
+
+    async def _netdev_ids(self, name: str) -> set[str]:
+        """The netdev ids of a running VM, parsed from HMP ``info network``.
+
+        QEMU 11 removed ``query-netdev``, so the human monitor text output is the
+        supported way to enumerate netdevs.
+        """
+        return {n["netdev"] for n in await self._info_network(name) if n["netdev"]}
+
+    async def _nic_for_mac(self, name: str, mac_address: str) -> tuple[str, str]:
+        """Map a MAC address to its ``(nic_id, netdev_id)`` pair.
+
+        ``netdev_id`` is empty for a NIC created at boot, whose netdev is bound to
+        a ``-netdev`` command-line option rather than a QMP ``netdev_add``.
+        """
+        wanted = mac_address.strip().lower()
+        for nic in await self._info_network(name):
+            if nic["mac"] == wanted:
+                return nic["device"], nic["netdev"]
+        raise VMNotFoundError(f"No interface with MAC address '{mac_address}' on VM '{name}'")
+
+    async def _info_network(self, name: str) -> list[dict[str, str]]:
+        """Parse HMP ``info network`` into ``{device, mac, netdev}`` entries."""
+        client = await self._require_qmp_client(name)
+        return _parse_info_network(await _monitor_command(client, "info network"))
+
+    async def _free_hotplug_bus(self, name: str) -> str:
+        """The id of an empty PCIe root port to hot-plug onto.
+
+        The generated command line pre-creates ``rpcN`` root ports on q35 because
+        the root complex (``pcie.0``) is not hotpluggable. A port is free when its
+        bus has no child devices in ``info qtree``.
+        """
+        client = await self._require_qmp_client(name)
+        buses = _parse_qtree(await _monitor_command(client, "info qtree"))
+        for n in range(HOTPLUG_SLOTS):
+            bus_id = f"{HOTPLUG_BUS_PREFIX}{n}"
+            if not buses.get(bus_id):
+                return bus_id
+        raise OperationNotSupportedError(
+            "No free hotplug slot on this VM: all PCIe root ports are occupied. "
+            "Stop the VM and raise HOTPLUG_SLOTS, or attach the device before starting."
+        )
+
+    async def _wait_for_device_gone(self, name: str, device_id: str, timeout: float = 5.0) -> bool:
+        """Wait until ``device_id`` leaves ``info qtree``.
+
+        A PCI unplug is completed by the guest OS acknowledging the eject request,
+        so ``device_del`` returns before the slot is actually free. Returns whether
+        the device disappeared within ``timeout``.
+        """
+        client = await self._require_qmp_client(name)
+        deadline = time.monotonic() + timeout
+        while True:
+            buses = _parse_qtree(await _monitor_command(client, "info qtree"))
+            if not any(device_id in children for children in buses.values()):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.25)
+
+    # ── Resources ────────────────────────────────────────────────────────────
+
+    async def set_resource_limits(self, name: str, max_ram_mb: int = 0, max_cpus: int = 0,
+                                  cpu_shares: int = 0, io_bandwidth_mbps: int = 0) -> None:
+        """Cap a running VM's RAM and disk I/O.
+
+        RAM is capped with the virtio-balloon device and disk throughput with
+        QEMU's I/O throttling. The vCPU count is fixed at launch and has no QEMU
+        runtime equivalent, so a ``max_cpus``/``cpu_shares`` request is reported
+        as unsupported instead of silently ignored.
+        """
+        if max_cpus or cpu_shares:
+            raise OperationNotSupportedError(
+                "QEMU cannot change a running VM's CPU allocation; vCPUs are fixed at launch"
+            )
+        client = await self._require_qmp_client(name)
+        if max_ram_mb:
+            config = await self._load_vm_config(name)
+            current_mb = int(config.get("ram_mb", 0) or max_ram_mb)
+            # The balloon value is the number of bytes to reclaim from the guest,
+            # i.e. the difference between the launch size and the requested cap.
+            reclaim_mb = max(0, current_mb - int(max_ram_mb))
+            await client.send("balloon", {"value": reclaim_mb * 1024 * 1024})
+        if io_bandwidth_mbps:
+            device = await self._find_disk_device(name)
+            # QEMU refuses the aggregate (``bps``) together with the per-direction
+            # limits, so the cap is applied to read and write separately.
+            bps = int(io_bandwidth_mbps) * 1024 * 1024
+            await client.send("block_set_io_throttle", {
+                "device": device,
+                "bps": 0, "bps_rd": bps, "bps_wr": bps,
+                "iops": 0, "iops_rd": 0, "iops_wr": 0,
+            })
 
     # ── Migration ────────────────────────────────────────────────────────────
 
@@ -1067,26 +1541,25 @@ class QEMUBackend(HypervisorBackend):
 
     async def attach_usb(self, name: str, vendor_id: str,
                          product_id: str) -> None:
-        """Attach a USB device to a QEMU VM."""
+        """Attach a host USB device to a QEMU VM.
+
+        ``usb-host`` wants numeric ``vendorid``/``productid``; the hexadecimal ids
+        callers pass are converted here, and the device is given a deterministic
+        ``id`` so it can be detached again (QMP has no USB enumeration query).
+        """
         client = await self._require_qmp_client(name)
         await client.send("device_add", {
             "driver": "usb-host",
-            "vendorid": vendor_id,
-            "productid": product_id,
+            "id": _usb_device_id(vendor_id, product_id),
+            "vendorid": _usb_id(vendor_id),
+            "productid": _usb_id(product_id),
         })
 
     async def detach_usb(self, name: str, vendor_id: str,
                          product_id: str) -> None:
-        """Detach a USB device from a QEMU VM."""
+        """Detach a host USB device previously attached with :meth:`attach_usb`."""
         client = await self._require_qmp_client(name)
-        # Find the device ID
-        result = await client.send("query-usb")
-        devices = result.get("return", [])
-        for dev in devices:
-            if (dev.get("vendor-id") == vendor_id and
-                    dev.get("product-id") == product_id):
-                await client.send("device_del", {"id": dev.get("id", "")})
-                break
+        await client.send("device_del", {"id": _usb_device_id(vendor_id, product_id)})
 
     # ── Internal helpers ─────────────────────────────────────────────────────
 
@@ -1097,6 +1570,12 @@ class QEMUBackend(HypervisorBackend):
             raise VMNotFoundError(f"VM '{name}' config not found")
         with open(config_path, "r", encoding="utf-8") as f:
             return json.load(f)
+
+    async def _save_vm_config(self, name: str, config: dict[str, Any]) -> None:
+        """Write a VM config dict back to disk as pretty JSON."""
+        config_path = self._vms_dir / f"{name}.json"
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
 
     def _build_qemu_args(self, config: dict[str, Any], headless: bool = False) -> list[str]:
         """Build QEMU command line from a VM config dict."""
@@ -1119,6 +1598,13 @@ class QEMUBackend(HypervisorBackend):
         ]
         machine_type = config.get("machine_type", "q35") or "q35"
         args.extend(["-machine", machine_type])
+        # Hotplug slots. q35's root complex (pcie.0) is not hotpluggable, so a
+        # couple of empty root ports are pre-created for the NIC/disk hotplug ops
+        # to attach to; without them device_add fails with "Bus 'pcie.0' does not
+        # support hotplugging".
+        if "q35" in machine_type:
+            for n in range(HOTPLUG_SLOTS):
+                args.extend(["-device", f"pcie-root-port,id={HOTPLUG_BUS_PREFIX}{n},chassis={n + 1}"])
         args.extend(["-smp", vcpus])
         args.extend(["-m", ram_mb])
         # "host"/"max" crash under WHPX ("Unexpected VP exit code 4" on this Windows 10 host); QEMU's default model
@@ -1170,16 +1656,24 @@ class QEMUBackend(HypervisorBackend):
                 if host_port and guest_port:
                     netdev_args.append(f"hostfwd=tcp::{host_port}-:{guest_port}")
         args.extend(["-netdev", ",".join(netdev_args)])
-        nic_args = ["virtio-net-pci", "netdev=net0"]
+        nic_args = ["virtio-net-pci", "netdev=net0", "id=nic0"]
         if mac_address:
             nic_args.append(f"mac={mac_address}")
         args.extend(["-device", ",".join(nic_args)])
+        # Memory balloon: lets set_resource_limits cap a guest's usable RAM at runtime.
+        args.extend(["-device", "virtio-balloon"])
 
         # Boot priority: the system disk first, unless the ISO is meant to boot first (installing). bootindex is what
         # UEFI firmware follows (it ignores -boot); SeaBIOS honours it too.
         iso_first = bool(iso_path and os.path.exists(iso_path)) and (
             (boot_order[0] if isinstance(boot_order, list) and boot_order else str(boot_order)[:1]) in ("cdrom", "d"))
         disk_index, iso_index = (1, 0) if iso_first else (0, 1)
+        # Direct kernel boot reserves bootindex 0 for the kernel itself; a device
+        # claiming the same index makes QEMU refuse to start. Shift the explicit
+        # indices one slot up so neither collides with the kernel.
+        if _extra_args_declare_direct_boot(extra_args):
+            disk_index += 1
+            iso_index += 1
 
         # Disk
         if disk_path:

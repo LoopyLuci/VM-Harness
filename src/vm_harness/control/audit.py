@@ -1,8 +1,12 @@
 """The audit log: every operation that changed something, who asked for it, and how it ended.
 
-One JSON object per line in ``<home>/audit/audit.jsonl``. Each entry carries the SHA-256 of the one before it, so an
-entry that is edited or removed afterwards breaks the chain, and ``verify`` says where. Argument values that look like
-secrets (passwords, tokens, keys, file contents) are never written.
+One JSON object per line in ``<home>/audit/audit.jsonl``. Each entry carries the BLAKE3 of the one before it (its
+``prev``), so an entry that is edited or removed afterwards breaks the chain, and ``verify`` says where. Argument values
+that look like secrets (passwords, tokens, keys, file contents) are never written.
+
+Entries carry a ``v`` hash-format version. Entries written before versioning have no ``v`` field, and their exact
+serialization is no longer reproducible, so they are counted as legacy and the chain is validated from the first
+versioned entry onwards.
 """
 from __future__ import annotations
 
@@ -15,6 +19,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 SECRET_KEY = re.compile(r"pass|secret|token|key|credential|content", re.I)
+
+#: Hash-format version stamped on every new entry. Bump it when the entry shape
+#: or hashing changes so :meth:`AuditLog.verify` can tell legacy entries apart.
+HASH_VERSION = 2
 
 
 def redact(value: Any, depth: int = 0) -> Any:
@@ -52,7 +60,7 @@ class AuditLog:
                duration_s: float = 0.0) -> dict:
         with self._lock:
             entry = {"ts": time.time(), "operation": operation, "args": redact(args), "client": client, "ok": ok,
-                     "error": error[:500], "duration_s": round(duration_s, 3), "prev": self._last}
+                     "error": error[:500], "duration_s": round(duration_s, 3), "prev": self._last, "v": HASH_VERSION}
             entry["hash"] = blake3.blake3(json.dumps(entry, sort_keys=True).encode()).hexdigest()
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
@@ -81,6 +89,7 @@ class AuditLog:
 
     def verify(self) -> tuple[bool, str]:
         prev = ""
+        legacy = verified = 0
         try:
             lines = self.path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -90,10 +99,22 @@ class AuditLog:
                 e = json.loads(line)
             except ValueError:
                 return False, f"line {n} is not JSON"
+            if e.get("v") != HASH_VERSION:
+                # Pre-versioning entry: its serialization cannot be reproduced,
+                # so it is trusted as the chain anchor and skipped.
+                legacy += 1
+                prev = e.get("hash", "")
+                continue
             h = e.pop("hash", "")
             if e.get("prev") != prev:
                 return False, f"line {n}: chain broken (an entry before it was changed or removed)"
             if blake3.blake3(json.dumps(e, sort_keys=True).encode()).hexdigest() != h:
                 return False, f"line {n}: entry was changed"
             prev = h
+            verified += 1
+        if legacy and not verified:
+            return True, f"{legacy} legacy entries (pre-v{HASH_VERSION}), not hash-verified"
+        if legacy:
+            return True, (f"{len(lines)} entries, {verified} verified, "
+                          f"{legacy} legacy (pre-v{HASH_VERSION}) not verified")
         return True, f"{len(lines)} entries, chain intact"

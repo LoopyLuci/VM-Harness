@@ -67,3 +67,62 @@ This document lists environment-specific gaps that are **not code defects** — 
 **Symptom:** All tests run on Windows 10 with WHPX acceleration.
 
 **Status:** The code is written to be cross-platform (Unix socket paths, POSIX paths in settings), but no Linux/macOS testing has been done. The `test_qmp_uri_unix` test is skipped on Windows with an explicit `skipTest("Unix sockets not supported on Windows")`.
+
+---
+
+## Snapshot: memory state cannot be captured under WHPX
+
+**Symptom:** `vm.snapshot.create` with `include_memory=true` fails with
+`OperationNotSupportedError: This host cannot create memory snapshots: Error: State blocked due to missing dirty memory tracking support`.
+
+**Root cause:** QEMU's `savevm` (an internal snapshot that includes RAM) needs
+dirty memory tracking, which the WHPX accelerator does not provide.
+
+**Workaround:** Create a disk-only snapshot (`include_memory=false`), which uses
+`blockdev-snapshot-internal-sync` and works on every accelerator.
+
+**To fix on a different host:** Use KVM (which provides dirty memory tracking) or
+run under TCG.
+
+---
+
+## Snapshot: internal snapshots cannot be restored here
+
+**Symptom:** `vm.snapshot.restore` fails with
+`OperationNotSupportedError: Cannot restore snapshot '...': Error: Device 'pflash1' is writable but does not support snapshots`.
+
+**Root cause:** `loadvm` restores device state too, and refuses to run while a
+writable, unsnapshottable device (the UEFI variable store, `pflash1`) is attached.
+This is inherent to UEFI guests with a writable varstore; a disk-only snapshot
+also carries no device state to restore.
+
+**To enable:** Attach the firmware as read-only, or use a VM without a writable
+pflash device.
+
+---
+
+## Display password: authentication must be enabled at launch
+
+**Symptom:** `vm.display_password` fails with
+`OperationNotSupportedError: SPICE authentication is disabled for VM '...'`.
+
+**Root cause:** QMP `set_password` only works when the display server was started
+with authentication enabled. VM-Harness launches SPICE/VNC on loopback with
+ticketing disabled unless `display_password` is set in the VM config, so a VM
+started without a password cannot gain one at runtime.
+
+**Workaround:** Set `display_password` in the VM configuration and restart the VM.
+
+---
+
+## Legacy QMP commands removed in QEMU 11.1
+
+Several commands the harness once relied on no longer exist; the modern
+replacements are now used instead:
+
+| Removed / never existed | Replacement now used |
+| --- | --- |
+| `change` (swap CD media) | `blockdev-change-medium` |
+| `spice_set_passwd` (HMP-only) | `set_password` (`protocol=spice`) |
+| `query-usb` (USB enumeration) | deterministic device id + `device_del` |
+| `blockdev-snapshot-sync` for internal snapshots | `blockdev-snapshot-internal-sync` |
