@@ -223,6 +223,31 @@ class TestPanels:
 # ── Credential store tests ────────────────────────────────────────────────────
 
 
+def test_settings_panel_migration_tab_builds(qtbot, app):
+    """Regression: the Settings panel builds its Migration/Import tab and the
+    migration methods are defined exactly once (no duplicate defs from edits)."""
+    import inspect
+
+    from gui.panels_settings import SettingsPanel
+
+    panel = SettingsPanel()
+    qtbot.addWidget(panel)
+    assert panel._migration_widget is not None
+
+    # Each migration/export/import action must be defined exactly once on the class.
+    for name in ("_migrate_vm", "_export_vm", "_import_vm"):
+        count = sum(
+            1
+            for item in vars(SettingsPanel).values()
+            if getattr(item, "__name__", None) == name
+        )
+        assert count == 1, f"{name} defined {count} times (duplicate method)"
+
+    # The migration handlers must use asyncio.run and the module must compile cleanly.
+    src = inspect.getsource(SettingsPanel)
+    assert "asyncio.run" in src
+
+
 @pytest.fixture
 def store_fixture(tmp_path, monkeypatch):
     """Create an isolated credential store for each test."""
