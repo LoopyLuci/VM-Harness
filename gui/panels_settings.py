@@ -7,6 +7,8 @@ Changes are saved to .env and take effect on next server restart.
 
 from __future__ import annotations
 
+import json
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -526,6 +528,9 @@ class SettingsPanel(QWidget):
         # ── Resource Limits Tab (WSL .wslconfig) ──────────────────────────────
         self._build_resource_limits_tab()
 
+        # ── Migration / Import Tab (export/import/migrate) ────────────────────
+        self._build_migration_tab()
+
         # ── Authentication Tab ─────────────────────────────────────────────────
         auth_tab = QWidget()
         auth_tab.setStyleSheet("background: #0f172a;")
@@ -819,6 +824,257 @@ class SettingsPanel(QWidget):
             self._rl_status.setText(f"❌ Failed to apply: {exc}")
             self._rl_status.setStyleSheet("color: #ef4444; font-size: 11px;")
 
+    def _build_migration_tab(self) -> None:
+        """Build the Migration / Import tab — export, import, and migrate VMs."""
+        widget = QWidget()
+        widget.setStyleSheet("background: #0f172a;")
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        self._migration_widget = widget
+
+        hint = QLabel(
+            "Export a VM to a tarball/qcow2, import from one, or live-migrate to "
+            "another host URI. Export/import are WSL-native (wsl --export/--import)."
+        )
+        hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        # ── Export ────────────────────────────────────────────────────────────
+        export_card = Card("Export VM to file")
+        layout.addWidget(export_card)
+        export_content = export_card.content_layout
+
+        exp_name_row = QWidget()
+        exp_name_layout = QHBoxLayout(exp_name_row)
+        exp_name_layout.setContentsMargins(0, 0, 0, 0)
+        exp_name_layout.setSpacing(8)
+        exp_name_label = QLabel("VM name:")
+        exp_name_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        exp_name_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        exp_name_layout.addWidget(exp_name_label)
+        self._mig_export_name = QLineEdit()
+        self._mig_export_name.setPlaceholderText("e.g. ubuntu-22.04")
+        self._mig_export_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        exp_name_layout.addWidget(self._mig_export_name)
+        export_content.addWidget(exp_name_row)
+
+        exp_path_row = QWidget()
+        exp_path_layout = QHBoxLayout(exp_path_row)
+        exp_path_layout.setContentsMargins(0, 0, 0, 0)
+        exp_path_layout.setSpacing(8)
+        exp_path_label = QLabel("Output path:")
+        exp_path_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        exp_path_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        exp_path_layout.addWidget(exp_path_label)
+        self._mig_export_path = QLineEdit()
+        self._mig_export_path.setPlaceholderText(str(Path.home() / "vm-export.tar"))
+        self._mig_export_path.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        exp_path_layout.addWidget(self._mig_export_path)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.setFixedHeight(28)
+        browse_btn.clicked.connect(lambda: self._browse_export_path())
+        exp_path_layout.addWidget(browse_btn)
+        export_content.addWidget(exp_path_row)
+
+        export_btn = QPushButton("Export")
+        export_btn.setFixedHeight(32)
+        export_btn.setStyleSheet("""
+            QPushButton { background: #2563eb; color: white; border: none;
+                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 16px; }
+            QPushButton:hover { background: #1d4ed8; }
+        """)
+        export_btn.clicked.connect(self._export_vm)
+        export_content.addWidget(export_btn)
+
+        # ── Import ────────────────────────────────────────────────────────────
+        import_card = Card("Import VM from file")
+        layout.addWidget(import_card)
+        import_content = import_card.content_layout
+
+        imp_path_row = QWidget()
+        imp_path_layout = QHBoxLayout(imp_path_row)
+        imp_path_layout.setContentsMargins(0, 0, 0, 0)
+        imp_path_layout.setSpacing(8)
+        imp_path_label = QLabel("Tarball path:")
+        imp_path_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        imp_path_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        imp_path_layout.addWidget(imp_path_label)
+        self._mig_import_path = QLineEdit()
+        self._mig_import_path.setPlaceholderText(str(Path.home() / "vm-export.tar"))
+        self._mig_import_path.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        imp_path_layout.addWidget(self._mig_import_path)
+        imp_browse = QPushButton("Browse…")
+        imp_browse.setFixedHeight(28)
+        imp_browse.clicked.connect(lambda: self._browse_import_path())
+        imp_path_layout.addWidget(imp_browse)
+        import_content.addWidget(imp_path_row)
+
+        imp_name_row = QWidget()
+        imp_name_layout = QHBoxLayout(imp_name_row)
+        imp_name_layout.setContentsMargins(0, 0, 0, 0)
+        imp_name_layout.setSpacing(8)
+        imp_name_label = QLabel("New name (optional):")
+        imp_name_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        imp_name_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        imp_name_layout.addWidget(imp_name_label)
+        self._mig_import_name = QLineEdit()
+        self._mig_import_name.setPlaceholderText("defaults to tarball name")
+        self._mig_import_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        imp_name_layout.addWidget(self._mig_import_name)
+        import_content.addWidget(imp_name_row)
+
+        import_btn = QPushButton("Import")
+        import_btn.setFixedHeight(32)
+        import_btn.setStyleSheet("""
+            QPushButton { background: #16a34a; color: white; border: none;
+                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 16px; }
+            QPushButton:hover { background: #15803d; }
+        """)
+        import_btn.clicked.connect(self._import_vm)
+        import_content.addWidget(import_btn)
+
+        # ── Migrate ───────────────────────────────────────────────────────────
+        migrate_card = Card("Migrate VM to another host")
+        layout.addWidget(migrate_card)
+        migrate_content = migrate_card.content_layout
+
+        mig_name_row = QWidget()
+        mig_name_layout = QHBoxLayout(mig_name_row)
+        mig_name_layout.setContentsMargins(0, 0, 0, 0)
+        mig_name_layout.setSpacing(8)
+        mig_name_label = QLabel("VM name:")
+        mig_name_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        mig_name_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        mig_name_layout.addWidget(mig_name_label)
+        self._mig_migrate_name = QLineEdit()
+        self._mig_migrate_name.setPlaceholderText("e.g. ubuntu-22.04")
+        self._mig_migrate_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        mig_name_layout.addWidget(self._mig_migrate_name)
+        migrate_content.addWidget(mig_name_row)
+
+        mig_uri_row = QWidget()
+        mig_uri_layout = QHBoxLayout(mig_uri_row)
+        mig_uri_layout.setContentsMargins(0, 0, 0, 0)
+        mig_uri_layout.setSpacing(8)
+        mig_uri_label = QLabel("Target URI:")
+        mig_uri_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        mig_uri_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        mig_uri_layout.addWidget(mig_uri_label)
+        self._mig_migrate_uri = QLineEdit()
+        self._mig_migrate_uri.setPlaceholderText("qemu+ssh://user@host/system")
+        self._mig_migrate_uri.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        mig_uri_layout.addWidget(self._mig_migrate_uri)
+        migrate_content.addWidget(mig_uri_row)
+
+        migrate_btn = QPushButton("Migrate")
+        migrate_btn.setFixedHeight(32)
+        migrate_btn.setStyleSheet("""
+            QPushButton { background: #7c3aed; color: white; border: none;
+                border-radius: 4px; font-size: 12px; font-weight: 600; padding: 0 16px; }
+            QPushButton:hover { background: #6d28d9; }
+        """)
+        migrate_btn.clicked.connect(self._migrate_vm)
+        migrate_content.addWidget(migrate_btn)
+
+        # Status
+        self._mig_status = QLabel("")
+        self._mig_status.setStyleSheet("color: #64748b; font-size: 11px;")
+        self._mig_status.setWordWrap(True)
+        layout.addWidget(self._mig_status)
+        layout.addStretch()
+
+        # Register the tab with the settings tab widget
+        self.tabs.addTab(widget, "Migration / Import")
+
+    def _browse_export_path(self) -> None:
+        path = QFileDialog.getSaveFileName(self, "Export VM", str(Path.home() / "vm-export.tar"), "Tarball (*.tar);;All files (*)")
+        if path and path[0]:
+            self._mig_export_path.setText(path[0])
+
+    def _browse_import_path(self) -> None:
+        path = QFileDialog.getOpenFileName(self, "Import VM", str(Path.home()), "Tarball (*.tar);;All files (*)")
+        if path and path[0]:
+            self._mig_import_path.setText(path[0])
+
+    def _set_mig_status(self, message: str, ok: bool = True) -> None:
+        self._mig_status.setText(message)
+        self._mig_status.setStyleSheet(
+            f"color: {'#22c55e' if ok else '#ef4444'}; font-size: 11px;"
+        )
+
+    def _migrate_vm(self) -> None:
+        """Migrate the named VM to the target URI."""
+        name = self._mig_migrate_name.text().strip()
+        uri = self._mig_migrate_uri.text().strip()
+        if not name or not uri:
+            self._set_mig_status("❌ VM name and target URI are required.", ok=False)
+            return
+        self._mig_status.setText("Migrating…")
+        try:
+            async def _run():
+                # Try WSL backend (export/import based) then QEMU
+                from vm_harness.hypervisor.wsl.backend import WSLBackend
+                from vm_harness.hypervisor.qemu.backend import QEMUBackend
+                try:
+                    backend = WSLBackend()
+                    if hasattr(backend, "migrate_vm"):
+                        await backend.migrate_vm(name, uri)
+                        return "migrated (wsl)"
+                except Exception:
+                    pass
+                backend = QEMUBackend()
+                await backend.migrate_vm(name, uri)
+                return "migrated (qemu)"
+
+            result = asyncio.run(_run())
+            self._set_mig_status(f"✅ {result}: {name} → {uri}")
+        except Exception as exc:
+            self._set_mig_status(f"❌ Migration failed: {exc}", ok=False)
+
+    def _export_vm(self) -> None:
+        """Export the named VM to the given path (WSL tarball)."""
+        name = self._mig_export_name.text().strip()
+        path = self._mig_export_path.text().strip()
+        if not name or not path:
+            self._set_mig_status("❌ VM name and output path are required.", ok=False)
+            return
+        self._mig_status.setText("Exporting…")
+        try:
+            from vm_harness.hypervisor.wsl.backend import WSLBackend
+
+            async def _run():
+                backend = WSLBackend()
+                await backend.export_vm(name, path)
+                return path
+
+            result = asyncio.run(_run())
+            self._set_mig_status(f"✅ Exported {name} → {result}")
+        except Exception as exc:
+            self._set_mig_status(f"❌ Export failed: {exc}", ok=False)
+
+    def _import_vm(self) -> None:
+        """Import a VM from the given tarball."""
+        path = self._mig_import_path.text().strip()
+        name = self._mig_import_name.text().strip() or None
+        if not path:
+            self._set_mig_status("❌ Tarball path is required.", ok=False)
+            return
+        self._mig_status.setText("Importing…")
+        try:
+            from vm_harness.hypervisor.wsl.backend import WSLBackend
+
+            async def _run():
+                backend = WSLBackend()
+                return await backend.import_vm(path, name)
+
+            result = asyncio.run(_run())
+            self._set_mig_status(f"✅ Imported as {result}")
+        except Exception as exc:
+            self._set_mig_status(f"❌ Import failed: {exc}", ok=False)
+
     def _on_accel_mode_changed(self, mode: str):
         """Handle acceleration mode change — show warning for TCG."""
         if mode == "tcg":
@@ -879,7 +1135,6 @@ class SettingsPanel(QWidget):
     def _save_settings(self):
         """Save all settings to .env with validation and feedback."""
         from pathlib import Path
-        from PyQt5.QtWidgets import QMessageBox
 
         env_path = Path(".env")
 
