@@ -7,6 +7,7 @@ Changes are saved to .env and take effect on next server restart.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from gui.theme import T
@@ -522,6 +523,9 @@ class SettingsPanel(QWidget):
         scheduler_settings_widget = SnapshotSchedulerSettingsWidget(self._snapshot_scheduler)
         self.tabs.addTab(scheduler_settings_widget, "Snapshots")
 
+        # ── Resource Limits Tab (WSL .wslconfig) ──────────────────────────────
+        self._build_resource_limits_tab()
+
         # ── Authentication Tab ─────────────────────────────────────────────────
         auth_tab = QWidget()
         auth_tab.setStyleSheet("background: #0f172a;")
@@ -644,6 +648,176 @@ class SettingsPanel(QWidget):
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: #64748b; font-size: 12px;")
         layout.addWidget(self.status_label)
+
+    def _build_resource_limits_tab(self) -> None:
+        """Build the Resource Limits tab — WSL .wslconfig memory/CPU/process settings.
+
+        Applies per-distro resource limits via the WSL backend's apply_wslconfig.
+        Note: limits take effect on the next distro start (WSL reads .wslconfig at
+        start time), so a restart prompt is shown after applying.
+        """
+        from gui.widgets import Card  # noqa: F401 - re-imported for symmetry
+
+        widget = QWidget()
+        widget.setStyleSheet("background: #0f172a;")
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        self._resource_limits_widget = widget
+
+        card = Card("WSL Resource Limits (.wslconfig)")
+        layout.addWidget(card)
+        content = card.content_layout
+
+        hint = QLabel(
+            "Per-distro resource limits written to %s\\n"
+            "Limits apply on the next distro start (WSL reads .wslconfig at start)."
+            % (Path.home() / ".wslconfig")
+        )
+        hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        hint.setWordWrap(True)
+        content.addWidget(hint)
+
+        # Distribution selector
+        dist_row = QWidget()
+        dist_row_layout = QHBoxLayout(dist_row)
+        dist_row_layout.setContentsMargins(0, 0, 0, 0)
+        dist_row_layout.setSpacing(8)
+        dist_label = QLabel("Distribution:")
+        dist_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        dist_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        dist_row_layout.addWidget(dist_label)
+        self._rl_distro_combo = QComboBox()
+        self._rl_distro_combo.addItems(["Ubuntu-22.04", "Ubuntu-24.04", "Debian", "kali-linux"])
+        self._rl_distro_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        dist_row_layout.addWidget(self._rl_distro_combo)
+        content.addWidget(dist_row)
+
+        # Memory (MB)
+        mem_row = QWidget()
+        mem_layout = QHBoxLayout(mem_row)
+        mem_layout.setContentsMargins(0, 0, 0, 0)
+        mem_layout.setSpacing(8)
+        mem_label = QLabel("Memory (MB, 0 = unlimited):")
+        mem_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        mem_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        mem_layout.addWidget(mem_label)
+        self._rl_memory_spin = QSpinBox()
+        self._rl_memory_spin.setRange(0, 1_048_576)
+        self._rl_memory_spin.setSingleStep(512)
+        self._rl_memory_spin.setValue(0)
+        self._rl_memory_spin.setSuffix(" MB")
+        self._rl_memory_spin.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        mem_layout.addWidget(self._rl_memory_spin)
+        content.addWidget(mem_row)
+
+        # Processors (CPUs)
+        cpu_row = QWidget()
+        cpu_layout = QHBoxLayout(cpu_row)
+        cpu_layout.setContentsMargins(0, 0, 0, 0)
+        cpu_layout.setSpacing(8)
+        cpu_label = QLabel("Processors (0 = host default):")
+        cpu_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        cpu_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        cpu_layout.addWidget(cpu_label)
+        self._rl_cpu_spin = QSpinBox()
+        self._rl_cpu_spin.setRange(0, 256)
+        self._rl_cpu_spin.setValue(0)
+        self._rl_cpu_spin.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        cpu_layout.addWidget(self._rl_cpu_spin)
+        content.addWidget(cpu_row)
+
+        # Swap
+        swap_row = QWidget()
+        swap_layout = QHBoxLayout(swap_row)
+        swap_layout.setContentsMargins(0, 0, 0, 0)
+        swap_layout.setSpacing(8)
+        swap_label = QLabel("Swap (MB, 0 = none):")
+        swap_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        swap_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        swap_layout.addWidget(swap_label)
+        self._rl_swap_spin = QSpinBox()
+        self._rl_swap_spin.setRange(0, 1_048_576)
+        self._rl_swap_spin.setValue(0)
+        self._rl_swap_spin.setSuffix(" MB")
+        self._rl_swap_spin.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        swap_layout.addWidget(self._rl_swap_spin)
+        content.addWidget(swap_row)
+
+        # Apply button
+        apply_btn = QPushButton("Apply Resource Limits")
+        apply_btn.setFixedHeight(32)
+        apply_btn.setStyleSheet("""
+            QPushButton {
+                background: #2563eb;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                font-size: 12px;
+                font-weight: 600;
+                padding: 0 16px;
+            }
+            QPushButton:hover { background: #1d4ed8; }
+            QPushButton:disabled { background: #1e293b; color: #475569; }
+        """)
+        apply_btn.clicked.connect(self._apply_resource_limits)
+        content.addWidget(apply_btn)
+
+        # Status
+        self._rl_status = QLabel("")
+        self._rl_status.setStyleSheet("color: #64748b; font-size: 11px;")
+        self._rl_status.setWordWrap(True)
+        content.addWidget(self._rl_status)
+        content.addStretch()
+
+        layout.addWidget(card)
+        layout.addStretch()
+
+        # Register the tab with the settings tab widget
+        self.tabs.addTab(widget, "Resource Limits")
+
+    def _apply_resource_limits(self) -> None:
+        """Apply WSL resource limits to the selected distribution."""
+        distro = self._rl_distro_combo.currentText()
+        memory_mb = self._rl_memory_spin.value()
+        cpus = self._rl_cpu_spin.value()
+        swap_mb = self._rl_swap_spin.value()
+
+        try:
+            from vm_harness.hypervisor.wsl.backend import WSLBackend
+            backend = WSLBackend()
+            # apply_wslconfig writes memory/cpus/wslg/systemd; swap handled via .wslconfig swap key
+            backend.apply_wslconfig(distro, memory_mb=memory_mb, cpus=cpus)
+            # Add swap if requested
+            if swap_mb > 0:
+                config_path = Path.home() / ".wslconfig"
+                if config_path.exists():
+                    text = config_path.read_text(encoding="utf-8")
+                    if f"swap={swap_mb // 1024}GB" not in text:
+                        # insert swap into the distro section
+                        lines = text.splitlines()
+                        new_lines = []
+                        in_section = False
+                        for line in lines:
+                            if line.strip() == f"[{distro}]":
+                                in_section = True
+                                new_lines.append(line)
+                                new_lines.append(f"swap={swap_mb // 1024}GB")
+                                continue
+                            if in_section and line.strip().startswith("[") and line.strip() != f"[{distro}]":
+                                in_section = False
+                            new_lines.append(line)
+                        config_path.write_text("\n".join(new_lines), encoding="utf-8")
+            self._rl_status.setText(
+                f"✅ Applied to {distro}: memory={memory_mb // 1024}GB, "
+                f"cpus={cpus or 'default'}, swap={swap_mb // 1024}GB. "
+                f"Restart the distro to activate (wsl --terminate {distro})."
+            )
+            self._rl_status.setStyleSheet("color: #22c55e; font-size: 11px;")
+        except Exception as exc:
+            self._rl_status.setText(f"❌ Failed to apply: {exc}")
+            self._rl_status.setStyleSheet("color: #ef4444; font-size: 11px;")
 
     def _on_accel_mode_changed(self, mode: str):
         """Handle acceleration mode change — show warning for TCG."""
